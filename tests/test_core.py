@@ -130,7 +130,7 @@ def _write_loop_tags(path: str, loop_start: int, loop_end: int):
 def test_find_loop_pairs_puts_embedded_tags_first(flac_track_path):
     _write_loop_tags(flac_track_path, LOOP_START + 123, LOOP_END + 123)
 
-    pairs = MusicLooper(flac_track_path).find_loop_pairs()
+    pairs = MusicLooper(flac_track_path).find_loop_pairs(read_tags=None, analyze_tagged=True)
 
     assert pairs[0].from_metadata
     assert (pairs[0].loop_start, pairs[0].loop_end) == (LOOP_START + 123, LOOP_END + 123)
@@ -138,10 +138,24 @@ def test_find_loop_pairs_puts_embedded_tags_first(flac_track_path):
     assert not any(pair.from_metadata for pair in pairs[1:])
 
 
-def test_find_loop_pairs_can_ignore_embedded_tags(flac_track_path):
+def test_find_loop_pairs_returns_only_embedded_tags_without_analyze_tagged(monkeypatch, flac_track_path):
     _write_loop_tags(flac_track_path, LOOP_START + 123, LOOP_END + 123)
 
-    pairs = MusicLooper(flac_track_path).find_loop_pairs(use_embedded_tags=False)
+    def fail_analysis(*args, **kwargs):
+        raise AssertionError("the audio should not be analyzed")
+    monkeypatch.setattr(core, "find_best_loop_points", fail_analysis)
+
+    pairs = MusicLooper(flac_track_path).find_loop_pairs(read_tags=None)
+
+    assert [(pair.loop_start, pair.loop_end, pair.from_metadata) for pair in pairs] == [
+        (LOOP_START + 123, LOOP_END + 123, True)
+    ]
+
+
+def test_find_loop_pairs_ignores_embedded_tags_by_default(flac_track_path):
+    _write_loop_tags(flac_track_path, LOOP_START + 123, LOOP_END + 123)
+
+    pairs = MusicLooper(flac_track_path).find_loop_pairs()
 
     assert not any(pair.from_metadata for pair in pairs)
 
@@ -150,7 +164,7 @@ def test_find_loop_pairs_ignores_embedded_tags_with_approx_position(flac_track_p
     _write_loop_tags(flac_track_path, LOOP_START + 123, LOOP_END + 123)
 
     pairs = MusicLooper(flac_track_path).find_loop_pairs(
-        approx_loop_start=LOOP_START / SR, approx_loop_end=LOOP_END / SR
+        approx_loop_start=LOOP_START / SR, approx_loop_end=LOOP_END / SR, read_tags=None
     )
 
     assert not any(pair.from_metadata for pair in pairs)
@@ -166,37 +180,37 @@ def test_no_embedded_tags(track_path):
     assert MusicLooper(track_path).read_embedded_loop_pair() is None
 
 
-def test_tags_only_returns_embedded_tags_without_analysis(monkeypatch, flac_track_path):
+def test_read_tags_returns_embedded_tags_without_analysis(monkeypatch, flac_track_path):
     _write_loop_tags(flac_track_path, LOOP_START + 123, LOOP_END + 123)
 
     def fail_analysis(*args, **kwargs):
         raise AssertionError("the audio should not be analyzed")
     monkeypatch.setattr(core, "find_best_loop_points", fail_analysis)
 
-    pairs = MusicLooper(flac_track_path).find_loop_pairs(tags_only=True)
+    pairs = MusicLooper(flac_track_path).find_loop_pairs(read_tags=True)
 
     assert len(pairs) == 1
     assert pairs[0].from_metadata
     assert (pairs[0].loop_start, pairs[0].loop_end) == (LOOP_START + 123, LOOP_END + 123)
 
 
-def test_tags_only_without_tags_raises(flac_track_path):
+def test_read_tags_without_tags_raises(flac_track_path):
     with pytest.raises(LoopNotFoundError, match="No loop start tag"):
-        MusicLooper(flac_track_path).find_loop_pairs(tags_only=True)
+        MusicLooper(flac_track_path).find_loop_pairs(read_tags=True)
 
 
-def test_tags_only_with_out_of_range_tags_raises(flac_track_path, track):
+def test_read_tags_with_out_of_range_tags_raises(flac_track_path, track):
     _write_loop_tags(flac_track_path, LOOP_START, track.size + 1)
 
     with pytest.raises(LoopNotFoundError, match="do not fit in the audio"):
-        MusicLooper(flac_track_path).find_loop_pairs(tags_only=True)
+        MusicLooper(flac_track_path).find_loop_pairs(read_tags=True)
 
 
-def test_tags_only_with_invalid_tag_value_raises(flac_track_path):
+def test_read_tags_with_invalid_tag_value_raises(flac_track_path):
     _write_loop_tags(flac_track_path, LOOP_START, "end")
 
     with pytest.raises(LoopNotFoundError, match="invalid"):
-        MusicLooper(flac_track_path).find_loop_pairs(tags_only=True)
+        MusicLooper(flac_track_path).find_loop_pairs(read_tags=True)
 
 
 # --- Lossless trim ---
@@ -596,15 +610,15 @@ def _smpl_chunk(loops, sampler_data=b"", manufacturer=7):
 
 
 def test_smpl_loop_is_used_as_embedded_loop(track_path, tmp_path):
-    from pymusiclooper.wav import write_smpl_loop
+    from pymusiclooper.wav_smpl import write_wav_smpl
 
     source_path = tmp_path / "track.wav"
     source_path.write_bytes(open(track_path, "rb").read())
-    write_smpl_loop(str(source_path), LOOP_START + 123, LOOP_END + 123, SR)
+    write_wav_smpl(str(source_path), LOOP_START + 123, LOOP_END + 123, SR)
     looper = MusicLooper(str(source_path))
 
     assert looper.read_tags(None, None) == (LOOP_START + 123, LOOP_END + 123)
-    pair = looper.find_loop_pairs()[0]
+    pair = looper.find_loop_pairs(read_tags=None)[0]
     assert pair.from_metadata
     assert (pair.loop_start, pair.loop_end) == (LOOP_START + 123, LOOP_END + 123)
     # Explicitly named tags are not replaced by the sampler loop
@@ -613,40 +627,40 @@ def test_smpl_loop_is_used_as_embedded_loop(track_path, tmp_path):
 
 
 def test_loop_tags_take_precedence_over_smpl_loop(track_path, tmp_path):
-    from pymusiclooper.wav import write_smpl_loop
+    from pymusiclooper.wav_smpl import write_wav_smpl
 
     source_path = tmp_path / "track.wav"
     source_path.write_bytes(open(track_path, "rb").read())
-    write_smpl_loop(str(source_path), 1000, 2000, SR)
+    write_wav_smpl(str(source_path), 1000, 2000, SR)
     _write_loop_tags(str(source_path), LOOP_START, LOOP_END)
 
     assert MusicLooper(str(source_path)).read_tags(None, None) == (LOOP_START, LOOP_END)
 
 
 def test_read_smpl_loop_uses_first_forward_loop(track_path, tmp_path):
-    from pymusiclooper.wav import read_smpl_loop
+    from pymusiclooper.wav_smpl import read_wav_smpl
 
     source_path = tmp_path / "track.wav"
     source_path.write_bytes(open(track_path, "rb").read())
     # A ping-pong loop first, then a forward loop
     _append_wav_chunk(source_path, b"smpl", _smpl_chunk([(1, 1, 10, 20), (2, 0, 1000, 1999)]))
 
-    assert read_smpl_loop(str(source_path)) == (1000, 2000)
+    assert read_wav_smpl(str(source_path)) == (1000, 2000)
 
 
 @pytest.mark.parametrize("filename", ["track.flac", "track.ogg"])
 def test_read_smpl_loop_ignores_other_formats(track, tmp_path, filename):
-    from pymusiclooper.wav import read_smpl_loop
+    from pymusiclooper.wav_smpl import read_wav_smpl
 
     source_path = tmp_path / filename
     sf.write(source_path, track, SR)
 
-    assert read_smpl_loop(str(source_path)) is None
+    assert read_wav_smpl(str(source_path)) is None
 
 
 @pytest.mark.parametrize("trim", [False, True])
 def test_export_tags_writes_smpl_loop_to_wav(track_path, tmp_path, trim):
-    from pymusiclooper.wav import read_smpl_loop
+    from pymusiclooper.wav_smpl import read_wav_smpl
 
     written = MusicLooper(track_path).export_tags(
         LOOP_START, LOOP_END, "LOOPSTART", "LOOPLENGTH", output_dir=str(tmp_path), trim=trim, keep_after=100
@@ -654,7 +668,7 @@ def test_export_tags_writes_smpl_loop_to_wav(track_path, tmp_path, trim):
 
     output_path = str(tmp_path / "track-tagged.wav")
     assert written == (str(LOOP_START), str(LOOP_END - LOOP_START))
-    assert read_smpl_loop(output_path) == (LOOP_START, LOOP_END)
+    assert read_wav_smpl(output_path) == (LOOP_START, LOOP_END)
     assert MusicLooper(output_path).read_tags("LOOPSTART", "LOOPLENGTH") == (LOOP_START, LOOP_END)
     assert sf.info(output_path).frames == (LOOP_END + 100 if trim else sf.info(track_path).frames)
     smpl = _wav_chunks(Path(output_path))[b"smpl"]
@@ -671,13 +685,13 @@ def test_export_tags_does_not_write_smpl_loop_to_other_formats(flac_track_path, 
 
 
 def test_write_smpl_loop_keeps_existing_sampler_data(track_path, tmp_path):
-    from pymusiclooper.wav import write_smpl_loop
+    from pymusiclooper.wav_smpl import write_wav_smpl
 
     source_path = tmp_path / "track.wav"
     source_path.write_bytes(open(track_path, "rb").read())
     _append_wav_chunk(source_path, b"smpl", _smpl_chunk([(5, 0, 10, 20), (6, 1, 30, 40)], sampler_data=b"\x01\x02\x03\x04"))
 
-    write_smpl_loop(str(source_path), LOOP_START, LOOP_END, SR)
+    write_wav_smpl(str(source_path), LOOP_START, LOOP_END, SR)
 
     assert _wav_chunks(source_path)[b"smpl"] == _smpl_chunk(
         [(5, 0, LOOP_START, LOOP_END - 1), (6, 1, 30, 40)], sampler_data=b"\x01\x02\x03\x04"
@@ -686,13 +700,13 @@ def test_write_smpl_loop_keeps_existing_sampler_data(track_path, tmp_path):
 
 
 def test_write_smpl_loop_adds_loop_to_sampler_chunk_without_loops(track_path, tmp_path):
-    from pymusiclooper.wav import write_smpl_loop
+    from pymusiclooper.wav_smpl import write_wav_smpl
 
     source_path = tmp_path / "track.wav"
     source_path.write_bytes(open(track_path, "rb").read())
     _append_wav_chunk(source_path, b"smpl", _smpl_chunk([], sampler_data=b"\x01\x02\x03\x04"))
 
-    write_smpl_loop(str(source_path), LOOP_START, LOOP_END, SR)
+    write_wav_smpl(str(source_path), LOOP_START, LOOP_END, SR)
 
     assert _wav_chunks(source_path)[b"smpl"] == _smpl_chunk(
         [(0, 0, LOOP_START, LOOP_END - 1)], sampler_data=b"\x01\x02\x03\x04"
@@ -700,14 +714,14 @@ def test_write_smpl_loop_adds_loop_to_sampler_chunk_without_loops(track_path, tm
 
 
 def test_detected_loop_matching_embedded_loop_is_not_listed_twice(flac_track_path):
-    detected = MusicLooper(flac_track_path).find_loop_pairs(use_embedded_tags=False)[0]
+    detected = MusicLooper(flac_track_path).find_loop_pairs()[0]
     _write_loop_tags(flac_track_path, detected.loop_start, detected.loop_end)
 
-    pairs = MusicLooper(flac_track_path).find_loop_pairs()
+    pairs = MusicLooper(flac_track_path).find_loop_pairs(read_tags=None, analyze_tagged=True)
 
     assert pairs[0].from_metadata
     assert (pairs[0].loop_start, pairs[0].loop_end) == (detected.loop_start, detected.loop_end)
-    tolerance = int(0.005 * SR)
+    tolerance = int(0.05 * SR)
     assert not any(
         abs(pair.loop_start - detected.loop_start) <= tolerance and abs(pair.loop_end - detected.loop_end) <= tolerance
         for pair in pairs[1:]

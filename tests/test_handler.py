@@ -209,9 +209,9 @@ def _run_batch(monkeypatch, in_dir, out_dir, **kwargs):
     return {os.path.basename(result.path): result for result in results}, "\n".join(printed)
 
 
-def test_batch_tags_only_skips_files_without_valid_tags(monkeypatch, batch_dir, tmp_path):
+def test_batch_read_tags_skips_files_without_valid_tags(monkeypatch, batch_dir, tmp_path):
     out_dir = tmp_path / "out"
-    results, summary = _run_batch(monkeypatch, batch_dir, out_dir, tags_only=True, trim=True)
+    results, summary = _run_batch(monkeypatch, batch_dir, out_dir, read_tags=True, trim=True)
 
     assert {name: result.outcome for name, result in results.items()} == {
         "tagged.flac": "tags",
@@ -234,10 +234,10 @@ def test_batch_tags_only_skips_files_without_valid_tags(monkeypatch, batch_dir, 
 
 
 def test_batch_counts_tagged_and_detected_loop_points(monkeypatch, batch_dir, tmp_path):
-    results, summary = _run_batch(monkeypatch, batch_dir, tmp_path / "out", to_txt=True)
+    results, summary = _run_batch(monkeypatch, batch_dir, tmp_path / "out", read_tags=None, to_txt=True)
 
     assert results["tagged.flac"].outcome == "tags"
-    # Without --tags-only, files without valid loop tags fall back to the detected loop points
+    # Without --read-tags, files without valid loop tags fall back to the detected loop points
     assert results["untagged.flac"].outcome == "detected"
     assert results["bad_tags.flac"].outcome == "detected"
     assert results["notes.txt"].outcome == "not_audio"

@@ -25,7 +25,10 @@ from pymusiclooper.utils import download_audio, get_outputdir, mk_outputdir
 # CLI --help styling
 click.rich_click.OPTION_GROUPS = _OPTION_GROUPS
 click.rich_click.COMMAND_GROUPS = _COMMAND_GROUPS
-click.rich_click.USE_RICH_MARKUP = True
+if hasattr(click.rich_click, "TEXT_MARKUP"):
+    click.rich_click.TEXT_MARKUP = "rich"
+else:
+    click.rich_click.USE_RICH_MARKUP = True
 # End CLI styling
 
 
@@ -77,18 +80,49 @@ def common_loop_options(f):
     @click.option('--approx-loop-position', type=click.FloatRange(min=0), nargs=2, default=None, help='The approximate desired loop start and loop end in seconds. [dim]([cyan]+/-2[/] second search window for each point)[/]')
     @click.option("--brute-force", is_flag=True, default=False, help=r"Check the entire audio track instead of just the detected beats. [dim yellow](Warning: may take several minutes to complete.)[/]")
     @click.option("--disable-pruning", is_flag=True, default=False, help="Disables filtering of the detected loop points from the initial pass.")
-    @click.option("--ignore-tags", is_flag=True, default=False, help="Ignore loop points already stored in the file's metadata tags (e.g. LOOP_START/LOOP_END), which are otherwise used as the first choice.")
-    @click.option("--tags-only", is_flag=True, default=False, help="Only use the loop points stored in the file's metadata tags, skipping the loop analysis; files without valid loop tags are skipped. [dim](Much faster for files that are already tagged.)[/]")
 
     @functools.wraps(f)
     def wrapper_common_options(*args, **kwargs):
-        if kwargs.get("tags_only") and kwargs.get("ignore_tags"):
-            raise click.UsageError("--tags-only and --ignore-tags cannot be used together.")
-        if kwargs.get("tags_only") and kwargs.get("approx_loop_position"):
-            raise click.UsageError("--tags-only and --approx-loop-position cannot be used together.")
         return f(*args, **kwargs)
 
     return wrapper_common_options
+
+
+def read_tags_option(f):
+    @click.option("--read-tags/--no-read-tags", is_flag=True, default=None, help="Always determine loop points from metadata tags (or a WAV file's smpl chunk), skipping files without valid ones / always run loop analysis. Default: use tags if present, analysis otherwise [dim](in interactive mode, the detected loop points are listed after the tagged ones)[/].")
+    # Former names of --read-tags/--no-read-tags, kept for compatibility
+    @click.option("--tags-only", is_flag=True, default=False, hidden=True)
+    @click.option("--ignore-tags", is_flag=True, default=False, hidden=True)
+
+    @functools.wraps(f)
+    def wrapper_read_tags_option(*args, **kwargs):
+        tags_only = kwargs.pop("tags_only", False)
+        ignore_tags = kwargs.pop("ignore_tags", False)
+        read_tags = kwargs.get("read_tags")
+        if (tags_only and (ignore_tags or read_tags is False)) or (ignore_tags and read_tags is True):
+            raise click.UsageError("--read-tags and --no-read-tags cannot be used together.")
+        if tags_only:
+            read_tags = True
+        elif ignore_tags:
+            read_tags = False
+        kwargs["read_tags"] = read_tags
+        if read_tags is True and kwargs.get("approx_loop_position"):
+            raise click.UsageError("--read-tags and --approx-loop-position cannot be used together.")
+        return f(*args, **kwargs)
+
+    return wrapper_read_tags_option
+
+
+def common_read_tag_options(f):
+    @read_tags_option
+    @click.option("--tag-names", type=str, required=False, default=None, nargs=2, help="Name of the loop metadata tags to read from, e.g. --tag-names LOOP_START LOOP_END (note: values must be integers and in sample units). Default: auto-detected.")
+    @click.option("--tag-offset/--no-tag-offset", is_flag=True, default=None, help="Always parse second loop metadata tag as a relative length / or as an absolute length. Default: auto-detected based on tag name.")
+
+    @functools.wraps(f)
+    def wrapper_read_tag_options(*args, **kwargs):
+        return f(*args, **kwargs)
+
+    return wrapper_read_tag_options
 
 
 def common_export_options(f):
@@ -105,8 +139,10 @@ def common_export_options(f):
 @cli_main.command()
 @common_path_options
 @common_loop_options
+@common_read_tag_options
+@click.option("--start-before-end", type=click.FloatRange(min=0, min_open=True), default=None, help="Start playback this many seconds before the loop end point to preview the loop transition quickly.")
 def play(**kwargs):
-    """Play an audio file on repeat from the terminal with the best discovered loop points, or a chosen point if interactive mode is active."""
+    """Play an audio file on repeat from the terminal with the best discovered loop points, metadata tags, or a chosen point if interactive mode is active."""
     try:
         if kwargs.get("url", None) is not None:
             kwargs["path"] = download_audio(kwargs["url"], tempfile.gettempdir())
@@ -122,9 +158,8 @@ def play(**kwargs):
             handler = LoopHandler(**kwargs)
 
         in_samples = "PML_DISPLAY_SAMPLES" in os.environ
-        interactive_mode = "PML_INTERACTIVE_MODE" in os.environ
 
-        chosen_loop_pair = handler.choose_loop_pair(interactive_mode=interactive_mode)
+        chosen_loop_pair = handler.choose_loop_pair(interactive_mode=handler.interactive_mode)
 
         start_time = handler.format_time(chosen_loop_pair.loop_start, in_samples=in_samples)
         end_time = handler.format_time(chosen_loop_pair.loop_end, in_samples=in_samples)
@@ -139,7 +174,17 @@ def play(**kwargs):
         )
         rich_console.print("(Press [red]Ctrl+C[/] to stop looping.)")
 
-        handler.play_looping(chosen_loop_pair.loop_start, chosen_loop_pair.loop_end)
+        start_from = 0
+        start_before_end = kwargs.get("start_before_end")
+        if start_before_end is not None:
+            offset = handler.musiclooper.seconds_to_samples(start_before_end)
+            start_from = max(0, chosen_loop_pair.loop_end - offset)
+
+        handler.play_looping(
+            chosen_loop_pair.loop_start,
+            chosen_loop_pair.loop_end,
+            start_from=start_from,
+        )
 
     except YoutubeDLError:
         # Already logged from youtube.py
@@ -148,46 +193,29 @@ def play(**kwargs):
         print_exception(e)
 
 
-@cli_main.command()
+@cli_main.command(deprecated=True)
 @click.option('--path', type=click.Path(exists=True), required=True, help='Path to the audio file.')
 @click.option("--tag-names", type=str, required=False, nargs=2, help="Name of the loop metadata tags to read from, e.g. --tag-names LOOP_START LOOP_END  (note: values must be integers and in sample units). Default: auto-detected.")
 @click.option("--tag-offset/--no-tag-offset", is_flag=True, default=None, help="Always parse second loop metadata tag as a relative length / or as an absolute length. Default: auto-detected based on tag name.")
-def play_tagged(path, tag_names, tag_offset):
-    """Skips loop analysis and reads the loop points directly from the tags present in the file."""
-    try:
-        if tag_names is None:
-            tag_names = [None, None]
-
-        looper = MusicLooper(path)
-        loop_start, loop_end = looper.read_tags(tag_names[0], tag_names[1], tag_offset)
-
-        in_samples = "PML_DISPLAY_SAMPLES" in os.environ
-
-        start_time = (
-            loop_start
-            if in_samples
-            else looper.samples_to_ftime(loop_start)
-        )
-        end_time = (
-            loop_end
-            if in_samples
-            else looper.samples_to_ftime(loop_end)
-        )
-
-        rich_console.print(f"\nPlaying with looping active from [green]{end_time}[/] back to [green]{start_time}[/]")
-        rich_console.print("(Press [red]Ctrl+C[/] to stop looping.)")
-
-        looper.play_looping(loop_start, loop_end)
-
-    except Exception as e:
-        print_exception(e)
+@click.option("--start-before-end", type=click.FloatRange(min=0, min_open=True), default=None, help="Start playback this many seconds before the loop end point to preview the loop transition quickly.")
+def play_tagged(path, tag_names, tag_offset, start_before_end):
+    """[Deprecated: use 'play --read-tags' instead.] Skips loop analysis and reads the loop points directly from the tags present in the file."""
+    play.callback(
+        path=path,
+        tag_names=tag_names,
+        tag_offset=tag_offset,
+        read_tags=True,
+        start_before_end=start_before_end,
+    )
 
 
 @cli_main.command()
 @common_path_options
 @common_loop_options
+@common_read_tag_options
 @common_export_options
 @click.option('--format', type=click.Choice(("WAV", "FLAC", "OGG", "MP3"), case_sensitive=False), default="WAV", show_default=True, help="Audio format to use for the exported split audio files.")
+@click.option("--loop-only", is_flag=True, default=False, help="Only export the loop section without the intro and outro sections.")
 def split_audio(**kwargs):
     """Split the input audio into intro, loop and outro sections."""
     kwargs["split_audio"] = True
@@ -196,19 +224,23 @@ def split_audio(**kwargs):
 @cli_main.command()
 @common_path_options
 @common_loop_options
+@common_read_tag_options
 @common_export_options
 @click.option('--format', type=click.Choice(("WAV", "FLAC", "OGG", "MP3"), case_sensitive=False), default="MP3", show_default=True, help="Audio format to use for the output audio file.")
-@click.option('--extended-length', type=float, required=True, help="Desired length of the extended looped track in seconds. [Must be longer than the audio's original length.]")
+@optgroup.group("extend duration", cls=RequiredMutuallyExclusiveOptionGroup, help="the target length or loop count of the extended audio")
+@optgroup.option('--extended-length', type=float, default=None, help=r"Desired length of the extended looped track in seconds. [Must be longer than the audio's original length.] [dim cyan]\[mutually exclusive with --extended-count][/] [dim red]\[at least one required][/]")
+@optgroup.option('--extended-count', type=click.FloatRange(min=1.0), default=None, help=r"Desired number of times to repeat the loop section. [dim cyan]\[mutually exclusive with --extended-length][/] [dim red]\[at least one required][/]")
 @click.option('--fade-length', type=float, default=5, show_default=True, help="Desired length of the loop fade out in seconds.")
-@click.option('--disable-fade-out', is_flag=True, default=False, help="Extend the track with all its sections (intro/loop/outro) without fading out. --extended-length will be treated as an 'at least' constraint.")
+@click.option('--disable-fade-out', is_flag=True, default=False, help="Extend the track with all its sections (intro/loop/outro) without fading out. --extended-length and --extended-count will be treated as an 'at least' constraint.")
 def extend(**kwargs):
-    """Create an extended version of the input audio by looping it to a specific length."""
+    """Create an extended version of the input audio by looping it to a specific length or loop count."""
     run_handler(**kwargs)
 
 
 @cli_main.command()
 @common_path_options
 @common_loop_options
+@common_read_tag_options
 @common_export_options
 @click.option("--export-to", type=click.Choice(("STDOUT", "TXT"), case_sensitive=False), default="STDOUT", show_default=True, help="STDOUT: print the loop points of a track in samples to the terminal; TXT: export the loop points of a track in samples and append to a loop.txt file.")
 @click.option("--fmt", type=click.Choice(("SAMPLES", "SECONDS", "TIME"), case_sensitive=False), default="SAMPLES", show_default=True, help="Export loop points formatted as samples (default), seconds, or time (mm:ss.sss).")
@@ -226,10 +258,21 @@ def export_points(**kwargs):
 @common_path_options
 @common_loop_options
 @common_export_options
-@click.option('--tag-names', type=str, required=True, nargs=2, help='Name of the loop metadata tags to use, e.g. --tag-names LOOP_START LOOP_END')
+@click.option('--tag-names', type=str, required=False, default=None, nargs=2, help='Name of the loop metadata tags to use, e.g. --tag-names LOOP_START LOOP_END. Optional for WAV files when writing a smpl chunk.')
 @click.option("--tag-offset/--no-tag-offset", is_flag=True, default=None, help="Always export second loop metadata tag as a relative length / or as an absolute length. Default: auto-detected based on tag name.")
+@click.option("--smpl/--no-smpl", is_flag=True, default=None, help="Write/skip a standard WAV RIFF smpl chunk containing the loop points. Default: enabled automatically for WAV files.")
+@click.option("--in-place", is_flag=True, default=False, help="Add loop metadata directly to the input file(s) without creating copies.")
+@read_tags_option
 def tag(**kwargs):
-    """Adds metadata tags of loop points to a copy of the input audio file(s)."""
+    """Adds metadata tags of loop points to a copy of the input audio file(s), or in-place with --in-place."""
+    if kwargs.get("tag_names") is None and kwargs.get("smpl") is False:
+        raise click.UsageError(
+            "Must specify --tag-names unless writing a WAV smpl chunk."
+        )
+    # Unlike the other commands, tag analyzes the audio by default, even if the file already has loop tags
+    if kwargs.get("read_tags") is None:
+        kwargs["read_tags"] = False
+    kwargs["tag_mode"] = True
     run_handler(**kwargs)
 
 
@@ -237,6 +280,7 @@ def tag(**kwargs):
 @common_path_options
 @common_loop_options
 @common_export_options
+@common_read_tag_options
 @click.option('--keep-after', type=click.IntRange(min=0), default=RECOMMENDED_KEEP_AFTER, show_default=True, help="Number of samples to keep after the loop end. [dim](A few samples avoid clicks in players that read slightly past the loop end, e.g. for resampling; use [cyan]0[/] to cut exactly at the loop end.)[/]")
 def trim(**kwargs):
     """Losslessly cut the audio after the loop end, keeping its original format, bit depth and metadata. [dim](WAV, FLAC and OGG Vorbis only)[/]"""

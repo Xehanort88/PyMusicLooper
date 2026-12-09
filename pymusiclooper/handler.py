@@ -25,17 +25,26 @@ class LoopHandler:
         self,
         *,
         path: str,
-        min_duration_multiplier: float,
+        min_duration_multiplier: float = 0.35,
         min_loop_duration: Optional[float] = None,
         max_loop_duration: Optional[float] = None,
         approx_loop_position: Optional[tuple] = None,
         brute_force: bool = False,
         disable_pruning: bool = False,
-        ignore_tags: bool = False,
-        tags_only: bool = False,
+        start_before_end: Optional[float] = None,
+        read_tags: Optional[bool] = False,
+        tag_names: Optional[Tuple[str, str]] = None,
+        tag_offset: Optional[bool] = None,
+        analyze_tagged: bool = False,
         _progressbar: Progress = None,
         **kwargs,
     ):
+        self.filepath = path
+        self._musiclooper = MusicLooper(filepath=path)
+        self.interactive_mode = "PML_INTERACTIVE_MODE" in os.environ
+        self.in_samples = "PML_DISPLAY_SAMPLES" in os.environ
+        self.start_before_end = start_before_end
+        self._progressbar = _progressbar
         if approx_loop_position is not None:
             self.approx_loop_start = approx_loop_position[0]
             self.approx_loop_end = approx_loop_position[1]
@@ -43,25 +52,37 @@ class LoopHandler:
             self.approx_loop_start = None
             self.approx_loop_end = None
 
-        self.filepath = path
-        self._musiclooper = MusicLooper(filepath=path)
+        # The detected loop points are only needed besides the tagged ones to choose among them, or to export them
+        analyze_tagged = analyze_tagged or self.interactive_mode
 
-        logging.info(f"Loaded \"{path}\". Analyzing...")
+        embedded_pair = None
+        if read_tags is True or (read_tags is None and approx_loop_position is None and not analyze_tagged):
+            # The loop points of the metadata tags are enough: skip the (slower) loop analysis
+            embedded_pair = self.musiclooper.read_embedded_loop_pair(
+                required=read_tags is True, tag_names=tag_names, tag_offset=tag_offset
+            )
 
-        self.loop_pair_list = self.musiclooper.find_loop_pairs(
-            min_duration_multiplier=min_duration_multiplier,
-            min_loop_duration=min_loop_duration,
-            max_loop_duration=max_loop_duration,
-            approx_loop_start=self.approx_loop_start,
-            approx_loop_end=self.approx_loop_end,
-            brute_force=brute_force,
-            disable_pruning=disable_pruning,
-            use_embedded_tags=not ignore_tags,
-            tags_only=tags_only,
-        )
-        self.interactive_mode = "PML_INTERACTIVE_MODE" in os.environ
-        self.in_samples = "PML_DISPLAY_SAMPLES" in os.environ
-        self._progressbar = _progressbar
+        if embedded_pair is not None:
+            self.loop_pair_list = [embedded_pair]
+        else:
+            logging.info(f"Loaded \"{path}\". Analyzing...")
+
+            self.loop_pair_list = self.musiclooper.find_loop_pairs(
+                min_duration_multiplier=min_duration_multiplier,
+                min_loop_duration=min_loop_duration,
+                max_loop_duration=max_loop_duration,
+                approx_loop_start=self.approx_loop_start,
+                approx_loop_end=self.approx_loop_end,
+                brute_force=brute_force,
+                disable_pruning=disable_pruning,
+                # Without analyze_tagged, the tags were already found missing or invalid above
+                read_tags=None if (read_tags is None and analyze_tagged) else False,
+                tag_names=tag_names,
+                tag_offset=tag_offset,
+                analyze_tagged=True,
+            )
+        # Whether the loop points read from the metadata tags are the first choice
+        self.used_tags = bool(self.loop_pair_list) and self.loop_pair_list[0].from_metadata
 
     def get_all_loop_pairs(self) -> List[LoopPair]:
         """
@@ -77,12 +98,14 @@ class LoopHandler:
     def format_time(self, samples: int, in_samples: bool = False):
         return samples if in_samples else self.musiclooper.samples_to_ftime(samples)
 
-    def play_looping(self, loop_start: int, loop_end: int):
-        self.musiclooper.play_looping(loop_start, loop_end)
+    def play_looping(self, loop_start: int, loop_end: int, start_from: int = 0):
+        self.musiclooper.play_looping(loop_start, loop_end, start_from=start_from)
 
     def choose_loop_pair(self, interactive_mode=False):
         index = 0
-        if self.loop_pair_list and interactive_mode:
+        # There is nothing to choose from when only the loop points of the metadata tags are listed
+        only_tagged = len(self.loop_pair_list) == 1 and self.loop_pair_list[0].from_metadata
+        if self.loop_pair_list and interactive_mode and not only_tagged:
             with _hideprogressbar(self._progressbar):
                 index = self.interactive_handler()
 
@@ -150,6 +173,8 @@ class LoopHandler:
                     return self.interactive_handler(show_top=total_candidates)
                 if num_input == "reset":
                     return self.interactive_handler()
+                if not num_input:
+                    raise ValueError
 
                 if num_input[-1] == "p":
                     idx = int(num_input[:-1])
@@ -164,8 +189,11 @@ class LoopHandler:
                     rich_console.print(f"Previewing loop [cyan]#{idx}[/] | (Press [red]Ctrl+C[/] to stop looping):")
                     loop_start = self.loop_pair_list[idx].loop_start
                     loop_end = self.loop_pair_list[idx].loop_end
-                    # start preview 5 seconds before the looping point
-                    offset = preview_looper.seconds_to_samples(5)
+                    # start preview before the looping point (default 5 seconds)
+                    preview_seconds = (
+                        self.start_before_end if self.start_before_end is not None else 5
+                    )
+                    offset = preview_looper.seconds_to_samples(preview_seconds)
                     preview_offset = loop_end - offset if loop_end - offset > 0 else 0
                     preview_looper.play_looping(loop_start, loop_end, start_from=preview_offset)
                     return get_user_input()
@@ -200,9 +228,8 @@ class LoopExportHandler(LoopHandler):
         approx_loop_position: Optional[tuple] = None,
         brute_force: bool = False,
         disable_pruning: bool = False,
-        ignore_tags: bool = False,
-        tags_only: bool = False,
         split_audio: bool = False,
+        loop_only: bool = False,
         format: Literal["WAV", "FLAC", "OGG", "MP3"] = "WAV",
         to_txt: bool = False,
         to_stdout: bool = False,
@@ -210,14 +237,32 @@ class LoopExportHandler(LoopHandler):
         alt_export_top: int = 0,
         tag_names: Optional[Tuple[str, str]] = None,
         tag_offset: Optional[bool] = None,
+        read_tags: Optional[bool] = False,
+        smpl: Optional[bool] = None,
+        in_place: bool = False,
+        tag_mode: bool = False,
         batch_mode: bool = False,
-        extended_length: float = 0,
+        extended_length: Optional[float] = None,
+        extended_count: Optional[float] = None,
         fade_length: float = 0,
         disable_fade_out: bool = False,
         trim: bool = False,
         keep_after: int = 0,
         **kwargs,
     ):
+        has_other_export = (
+            split_audio
+            or to_txt
+            or to_stdout
+            or bool(extended_length)
+            or extended_count is not None
+            or trim
+        )
+        effective_tag_mode = (
+            tag_mode
+            or (smpl is True)
+            or (tag_names is not None and not has_other_export and read_tags is False)
+        )
         super().__init__(
             path=path,
             min_duration_multiplier=min_duration_multiplier,
@@ -226,12 +271,17 @@ class LoopExportHandler(LoopHandler):
             approx_loop_position=approx_loop_position,
             brute_force=brute_force,
             disable_pruning=disable_pruning,
-            ignore_tags=ignore_tags,
-            tags_only=tags_only,
+            # The tag command (tag_mode) may read existing loop points to write them anew (with auto-detected tag names);
+            # tag names given for writing are not read
+            read_tags=read_tags if (tag_mode or not effective_tag_mode) else False,
+            tag_names=None if effective_tag_mode else tag_names,
+            tag_offset=None if effective_tag_mode else tag_offset,
+            analyze_tagged=alt_export_top != 0,
             **kwargs,
         )
         self.output_directory = output_dir
         self.split_audio = split_audio
+        self.loop_only = loop_only
         self.format = format
         self.to_txt = to_txt
         self.to_stdout = to_stdout
@@ -239,8 +289,16 @@ class LoopExportHandler(LoopHandler):
         self.alt_export_top = alt_export_top
         self.tag_names = tag_names
         self.tag_offset = tag_offset
+        self.smpl = smpl
+        self.in_place = in_place
+        self.tag_mode = effective_tag_mode
         self.batch_mode = batch_mode
+        if extended_length and extended_count is not None:
+            raise ValueError(
+                "Must not specify --extended-length and --extended-count simultaneously."
+            )
         self.extended_length = extended_length
+        self.extended_count = extended_count
         self.disable_fade_out = disable_fade_out
         self.fade_length = fade_length
         self.trim = trim
@@ -262,6 +320,8 @@ class LoopExportHandler(LoopHandler):
             self.interactive_mode
             and not self.trim
             and not self.to_stdout
+            # Tagging in place cannot also trim (see MusicLooper.export_tags)
+            and not (self.tag_mode and self.in_place)
             and self.musiclooper.supports_lossless_trim()
         ):
             with _hideprogressbar(self._progressbar):
@@ -274,17 +334,19 @@ class LoopExportHandler(LoopHandler):
         # TODO: refactor into a context manager instead
         try:
             # Runners that need an output directory
-            if (
-                self.tag_names
+            needs_output_dir = (
+                (self.tag_mode and not self.in_place)
                 or self.to_txt
                 or self.split_audio
-                or self.extended_length
+                or bool(self.extended_length)
+                or self.extended_count is not None
                 or self.trim
-            ) and not os.path.exists(self.output_directory):
+            )
+            if needs_output_dir and not os.path.exists(self.output_directory):
                 os.mkdir(self.output_directory)
                 self._is_autocreated_outdir = True
 
-            if self.tag_names is not None:
+            if self.tag_mode:
                 self.tag_runner(loop_start, loop_end)
 
             if self.to_txt:
@@ -293,11 +355,11 @@ class LoopExportHandler(LoopHandler):
             if self.split_audio:
                 self.split_audio_runner(loop_start, loop_end)
 
-            if self.extended_length:
+            if self.extended_length or self.extended_count is not None:
                 self.extend_track_runner(loop_start, loop_end)
 
             # The tag runner trims its tagged copy itself, so that a single file is written
-            if self.trim and self.tag_names is None:
+            if self.trim and not self.tag_mode:
                 self.trim_runner(loop_end)
         finally:
             if (
@@ -313,9 +375,13 @@ class LoopExportHandler(LoopHandler):
                 loop_start,
                 loop_end,
                 format=self.format,
-                output_dir=self.output_directory
+                output_dir=self.output_directory,
+                loop_only=self.loop_only,
             )
-            message = f"Successfully exported \"{self.musiclooper.filename}\" intro/loop/outro sections to \"{self.output_directory}\""
+            sections_desc = (
+                "loop section" if self.loop_only else "intro/loop/outro sections"
+            )
+            message = f"Successfully exported \"{self.musiclooper.filename}\" {sections_desc} to \"{self.output_directory}\""
             if self.batch_mode:
                 logging.info(message)
             else:
@@ -344,6 +410,7 @@ class LoopExportHandler(LoopHandler):
                 format=self.format,
                 output_dir=self.output_directory,
                 extended_length=self.extended_length,
+                extended_count=self.extended_count,
                 disable_fade_out=self.disable_fade_out,
                 fade_length=self.fade_length,
             )
@@ -441,25 +508,38 @@ class LoopExportHandler(LoopHandler):
             with open(out_path, mode="w") as f:
                 f.writelines(formatted_lines)
 
-    def tag_runner(self, loop_start: int, loop_end: int):        
-        loop_start_tag, loop_end_tag = self.tag_names
-        loop_start, loop_end = self.musiclooper.export_tags(
+    def tag_runner(self, loop_start: int, loop_end: int):
+        loop_start_tag, loop_end_tag = (
+            self.tag_names if self.tag_names is not None else (None, None)
+        )
+        out_start, out_end = self.musiclooper.export_tags(
             loop_start,
             loop_end,
             loop_start_tag,
             loop_end_tag,
             is_offset=self.tag_offset,
             output_dir=self.output_directory,
+            in_place=self.in_place,
+            write_smpl=self.smpl,
             trim=self.trim,
             keep_after=self.keep_after,
         )
+        if loop_start_tag is not None and loop_end_tag is not None:
+            tag_desc = f"{loop_start_tag}: {out_start} and {loop_end_tag}: {out_end}"
+        else:
+            tag_desc = f"smpl loop ({out_start} - {out_end})"
+
         if not self.trim:
             copy_description = "a copy"
         elif self.keep_after:
             copy_description = f"a copy trimmed {self.keep_after} samples after the loop end"
         else:
             copy_description = "a copy trimmed at the loop end"
-        message = f"Exported {loop_start_tag}: {loop_start} and {loop_end_tag}: {loop_end} of \"{self.musiclooper.filename}\" to {copy_description} in \"{self.output_directory}\""
+
+        if self.in_place:
+            message = f'Exported {tag_desc} in-place to "{self.musiclooper.filepath}"'
+        else:
+            message = f'Exported {tag_desc} of "{self.musiclooper.filename}" to {copy_description} in "{self.output_directory}"'
         if self.batch_mode:
             logging.info(message)
         else:
@@ -524,9 +604,16 @@ class BatchHandler:
         if len(files) == 0:
             raise FileNotFoundError(f"No files found in \"{self.directory_path}\"")
 
+        needs_output_dirs = not (
+            self.kwargs.get("in_place", False)
+            and not self.kwargs.get("split_audio", False)
+            and not self.kwargs.get("to_txt", False)
+            and not self.kwargs.get("extended_length")
+            and self.kwargs.get("extended_count") is None
+        )
         output_dirs = (
             None
-            if self.flatten
+            if self.flatten or not needs_output_dirs
             else self.clone_file_tree_structure(files, self.output_directory)
         )
 
@@ -550,7 +637,11 @@ class BatchHandler:
                     **self.kwargs,
                     "_progressbar": progress,
                     "path": file_path,
-                    "output_dir": self.output_directory if self.flatten else output_dirs[file_idx]
+                    "output_dir": (
+                        self.output_directory
+                        if (self.flatten or not needs_output_dirs)
+                        else output_dirs[file_idx]
+                    ),
                 }
                 try:
                     results.append(self._batch_export_helper(**task_kwargs))

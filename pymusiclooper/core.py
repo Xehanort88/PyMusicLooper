@@ -10,19 +10,53 @@ from typing import List, Optional, Tuple, Union
 import lazy_loader as lazy
 import numpy as np
 
-from pymusiclooper.analysis import LoopPair, find_best_loop_points
+from pymusiclooper.analysis import _DEDUP_PROXIMITY_S, LoopPair, find_best_loop_points
 from pymusiclooper.audio import MLAudio
 from pymusiclooper.exceptions import LoopNotFoundError
 from pymusiclooper.flac import copy_flac_metadata
 from pymusiclooper.ogg import trim_vorbis
 from pymusiclooper.playback import PlaybackHandler
-from pymusiclooper.wav import read_smpl_loop, trim_wav, write_smpl_loop
-
-# Detected loop points this close to the embedded ones (in seconds) are the same loop, so they are not listed twice
-_DUPLICATE_LOOP_TOLERANCE = 0.005
+from pymusiclooper.wav import trim_wav
+from pymusiclooper.wav_smpl import is_wav_file, read_wav_smpl, write_wav_smpl
 
 # Lazy-load external libraries when they're needed
 soundfile = lazy.load("soundfile")
+
+# Write audio in fixed-size frame chunks to avoid libsndfile stack overflows
+# (e.g. OGG/Vorbis on Windows and large buffers on Linux) and lower peak memory.
+_WRITE_CHUNK_FRAMES = 65536
+# Standard RIFF WAV uses a 32-bit size field; many players and parsers treat it
+# as signed (2 GiB limit, ~3h 06m 24s at 48 kHz stereo PCM_16). Automatically
+# upgrade WAV outputs exceeding this size to RF64 (64-bit WAV).
+_WAV_STANDARD_MAX_BYTES = (2**31) - 1
+
+
+def _resolve_soundfile_format(format: str, n_frames: int, n_channels: int) -> str:
+    """Returns the soundfile container format to use, upgrading large WAV files to RF64."""
+    if format.upper() == "WAV":
+        # Default soundfile subtype for WAV is PCM_16 (2 bytes per sample per channel)
+        estimated_bytes = 44 + int(n_frames) * int(n_channels) * 2
+        if estimated_bytes > _WAV_STANDARD_MAX_BYTES:
+            logging.info(
+                "Output WAV exceeds the 2 GiB standard RIFF limit; "
+                "using RF64 container format."
+            )
+            return "RF64"
+    return format
+
+
+def _write_audio_chunks(
+    sf_file,
+    audio: np.ndarray,
+    chunk_size: int = _WRITE_CHUNK_FRAMES,
+) -> None:
+    """Writes a numpy audio array to an open SoundFile in contiguous fixed-size chunks."""
+    n_frames = audio.shape[0]
+    if n_frames == 0:
+        return
+    for start in range(0, n_frames, chunk_size):
+        chunk = np.ascontiguousarray(audio[start : start + chunk_size])
+        sf_file.write(chunk)
 
 class MusicLooper:
     """High-level API access to PyMusicLooper's main functions."""
@@ -43,12 +77,15 @@ class MusicLooper:
         approx_loop_end: Optional[float] = None,
         brute_force: bool = False,
         disable_pruning: bool = False,
-        use_embedded_tags: bool = True,
-        tags_only: bool = False,
+        read_tags: Optional[bool] = False,
+        tag_names: Optional[Tuple[str, str]] = None,
+        tag_offset: Optional[bool] = None,
+        analyze_tagged: bool = False,
     ) -> List[LoopPair]:
         """Finds the best loop points for the track, according to the parameters specified.
-        If the file already has loop points stored in its metadata tags, they are returned as the first choice,
-        and detected loop points matching them (within 5ms) are left out.
+
+        Optionally, the loop points already stored in the file's metadata tags (or in a WAV file's `smpl` chunk)
+        are used instead of, or listed before, the detected ones (see `read_tags` and `analyze_tagged`).
 
         Args:
             min_duration_multiplier (float, optional): The minimum duration of a loop as a multiplier of track duration. Defaults to 0.35.
@@ -58,21 +95,30 @@ class MusicLooper:
             approx_loop_end (float, optional): The approximate location of the desired loop end (in seconds). If specified, must specify approx_loop_start as well. Defaults to None.
             brute_force (bool, optional): Checks the entire track instead of the detected beats (disclaimer: runtime may be significantly longer). Defaults to False.
             disable_pruning (bool, optional): Returns all the candidate loop points without filtering. Defaults to False.
-            use_embedded_tags (bool, optional): Places the loop points found in the file's metadata tags (if any) first in the returned list. Ignored if an approximate loop position is specified. Defaults to True.
-            tags_only (bool, optional): Returns only the loop points found in the file's metadata tags, without analyzing the audio (the other parameters are then ignored). Defaults to False.
+            read_tags (bool, optional): True: return only the loop points read from the file's metadata tags, without analyzing the audio
+                (the analysis parameters are then ignored); False: ignore the tags and analyze the audio;
+                None: use the tags if the file has valid ones, and analyze the audio otherwise. Tags are not read when an approximate loop position is specified
+                (unless `read_tags` is True). Defaults to False.
+            tag_names (Tuple[str, str], optional): Names of the loop start and loop end tags to read. Defaults to auto-detecting them.
+            tag_offset (bool, optional): Parse the loop end tag as a relative length (True) or as an absolute position (False). Defaults to auto-detecting based on the tag name.
+            analyze_tagged (bool, optional): When `read_tags` is None and the file has valid loop tags, also analyze the audio and
+                list the detected loop points after the tagged ones (detected loop points matching the tagged ones are left out). Defaults to False.
 
         Raises:
-            LoopNotFoundError: raised in case no loops were found, or with `tags_only`, if the file has no valid loop tags
+            LoopNotFoundError: raised in case no loops were found, or if `read_tags` is True and the file has no valid loop tags
 
         Returns:
             List[LoopPair]: A list of `LoopPair` objects containing the loop points related data. See the `LoopPair` class for more info.
         """
-        if tags_only:
-            return [self.read_embedded_loop_pair(required=True)]
+        tag_kwargs = {"tag_names": tag_names, "tag_offset": tag_offset}
+        if read_tags is True:
+            return [self.read_embedded_loop_pair(required=True, **tag_kwargs)]
 
         embedded_pair = None
-        if use_embedded_tags and approx_loop_start is None and approx_loop_end is None:
-            embedded_pair = self.read_embedded_loop_pair()
+        if read_tags is None and approx_loop_start is None and approx_loop_end is None:
+            embedded_pair = self.read_embedded_loop_pair(**tag_kwargs)
+            if embedded_pair is not None and not analyze_tagged:
+                return [embedded_pair]
 
         try:
             loop_pairs = find_best_loop_points(
@@ -91,7 +137,8 @@ class MusicLooper:
             loop_pairs = []
 
         if embedded_pair is not None:
-            tolerance = self.mlaudio.seconds_to_samples(_DUPLICATE_LOOP_TOLERANCE)
+            # Same proximity as the deduplication of the detected loop points
+            tolerance = self.mlaudio.seconds_to_samples(_DEDUP_PROXIMITY_S)
             loop_pairs = [
                 pair
                 for pair in loop_pairs
@@ -102,19 +149,27 @@ class MusicLooper:
 
         return loop_pairs
 
-    def read_embedded_loop_pair(self, required: bool = False) -> Optional[LoopPair]:
-        """Reads the loop points stored in the file's metadata tags (e.g. LOOP_START/LOOP_END), auto-detecting the tag names,
-        or else in a WAV file's sampler (smpl) chunk.
+    def read_embedded_loop_pair(
+        self,
+        required: bool = False,
+        tag_names: Optional[Tuple[str, str]] = None,
+        tag_offset: Optional[bool] = None,
+    ) -> Optional[LoopPair]:
+        """Reads the loop points stored in the file's metadata tags (e.g. LOOP_START/LOOP_END),
+        or else in a WAV file's sampler (smpl) chunk (when the tag names are auto-detected).
 
         Args:
             required (bool, optional): Raise a `LoopNotFoundError` explaining why, instead of returning None,
             if the file has no valid loop tags. Defaults to False.
+            tag_names (Tuple[str, str], optional): Names of the loop start and loop end tags to read. Defaults to auto-detecting them.
+            tag_offset (bool, optional): Parse the loop end tag as a relative length (True) or as an absolute position (False). Defaults to auto-detecting based on the tag name.
 
         Returns:
             Optional[LoopPair]: A `LoopPair` with `from_metadata=True`, or None if the file has no valid loop tags.
         """
+        loop_start_tag, loop_end_tag = tag_names if tag_names is not None else (None, None)
         try:
-            loop_start, loop_end = self.read_tags(None, None)
+            loop_start, loop_end = self.read_tags(loop_start_tag, loop_end_tag, tag_offset)
         except Exception as e:
             if required:
                 # read_tags raises a ValueError for missing tags, and a TypeError for non-integer values
@@ -138,7 +193,9 @@ class MusicLooper:
             logging.warning(f"{message} Ignoring them.")
             return None
 
-        logging.info(f"Found embedded loop points in the metadata tags: {loop_start} -> {loop_end}")
+        logging.info(
+            f"Loaded loop points from metadata tags of \"{self.filepath}\" ({loop_start}, {loop_end})."
+        )
 
         # Metadata loop points are not analyzed, so the similarity metrics are nominal
         return LoopPair(
@@ -204,142 +261,191 @@ class MusicLooper:
         loop_start: int,
         loop_end: int,
         format: str = "WAV",
-        output_dir: Optional[str] = None
+        output_dir: Optional[str] = None,
+        loop_only: bool = False,
     ):
-        """Exports the audio into three files: intro, loop and outro.
+        """Exports the audio into three files: intro, loop and outro (or only loop if `loop_only` is True).
 
         Args:
             loop_start (int): Loop start in samples.
             loop_end (int): Loop end in samples.
             format (str, optional): Audio format of the exported files (formats available depend on the `soundfile` library). Defaults to "WAV".
-            output_dir (str, optional): Path to the output directory. Defaults to the same diretcory as the source audio file.
+            output_dir (str, optional): Path to the output directory. Defaults to the same directory as the source audio file.
+            loop_only (bool, optional): If True, only export the `-loop` section without `-intro` and `-outro`. Defaults to False.
         """
         if output_dir is not None:
             out_path = os.path.join(output_dir, self.mlaudio.filename)
         else:
             out_path = os.path.abspath(self.mlaudio.filepath)
 
-        soundfile.write(
-            f"{out_path}-intro.{format.lower()}",
-            self.mlaudio.playback_audio[:loop_start],
-            self.mlaudio.rate,
-            format=format,
-        )
-        soundfile.write(
-            f"{out_path}-loop.{format.lower()}",
-            self.mlaudio.playback_audio[loop_start:loop_end],
-            self.mlaudio.rate,
-            format=format,
-        )
-        soundfile.write(
-            f"{out_path}-outro.{format.lower()}",
-            self.mlaudio.playback_audio[loop_end:],
-            self.mlaudio.rate,
-            format=format,
-        )
+        if loop_only:
+            sections = [
+                ("loop", self.mlaudio.playback_audio[loop_start:loop_end]),
+            ]
+        else:
+            sections = [
+                ("intro", self.mlaudio.playback_audio[:loop_start]),
+                ("loop", self.mlaudio.playback_audio[loop_start:loop_end]),
+                ("outro", self.mlaudio.playback_audio[loop_end:]),
+            ]
+
+        ext = format.lower()
+        for suffix, section_audio in sections:
+            sf_format = _resolve_soundfile_format(
+                format, section_audio.shape[0], self.mlaudio.n_channels
+            )
+            with soundfile.SoundFile(
+                f"{out_path}-{suffix}.{ext}",
+                mode="w",
+                samplerate=self.mlaudio.rate,
+                channels=self.mlaudio.n_channels,
+                format=sf_format,
+            ) as sf:
+                _write_audio_chunks(sf, section_audio)
 
     def extend(
         self,
         loop_start: int,
         loop_end: int,
-        extended_length: float,
+        extended_length: Optional[float] = None,
         fade_length: float = 5,
         disable_fade_out: bool = False,
         format: str = "WAV",
         output_dir: Optional[str] = None,
+        extended_count: Optional[float] = None,
     ) -> str:
-        """Extends the audio by looping to at least the specified length.
+        """Extends the audio by looping to at least the specified length or loop count.
         Returns the path to the extended audio file. 
 
         Args:
             loop_start (int): Loop start in samples.
             loop_end (int): Loop end in samples.
-            extended_length (float): Desired length of the extended audio in seconds.
+            extended_length (float, optional): Desired length of the extended audio in seconds. Mutually exclusive with `extended_count`.
             fade_length (float, optional): Desired length of the extended audio's fade out in seconds.
-            disable_fade_out (bool, optional): Disable fading out from the loop section, and instead, includes the audio outro section . If `True`, `extended_length` will be treated as an 'at least' constraint.
+            disable_fade_out (bool, optional): Disable fading out from the loop section, and instead, includes the audio outro section. If `True`, `extended_length` and `extended_count` will be treated as an 'at least' constraint.
             format (str, optional): Audio format of the exported files (formats available depend on the `soundfile` library). Defaults to "WAV".
             output_dir (str, optional): Path to the output directory. Defaults to the same directory as the source audio file.
+            extended_count (float, optional): Desired number of loop repetitions (>= 1). Mutually exclusive with `extended_length`.
         """
         if output_dir is not None:
             out_path = os.path.join(output_dir, self.mlaudio.filename)
         else:
             out_path = os.path.abspath(self.mlaudio.filepath)
 
-        if extended_length < self.mlaudio.total_duration:
+        if extended_length is None and extended_count is None:
+            raise ValueError(
+                "Must specify either extended_length or extended_count."
+            )
+        if extended_length is not None and extended_count is not None:
+            raise ValueError(
+                "Must not specify extended_length and extended_count simultaneously."
+            )
+        if (
+            extended_length is not None
+            and extended_length < self.mlaudio.total_duration
+        ):
             raise ValueError(
                 "Extended length must be greater than the audio's original length."
             )
+        if extended_count is not None and extended_count < 1:
+            raise ValueError("Extended count must be at least 1.")
 
         intro = self.mlaudio.playback_audio[:loop_start]
         loop = self.mlaudio.playback_audio[loop_start:loop_end]
         outro = self.mlaudio.playback_audio[loop_end:]
 
-        loop_extended_length = self.mlaudio.seconds_to_samples(extended_length) - intro.shape[0]
-
-        # If the outro will be included, account for its length when calculating the new loop duration
-        if disable_fade_out:
-            loop_extended_length -= outro.shape[0]
-
-        loop_factor = loop_extended_length / loop.shape[0]
-        left_over_multiplier = loop_factor - int(loop_factor)
-        extend_end_idx = loop_start + int(
-            (loop_end - loop_start) * left_over_multiplier
-        )
-
-        # Modify the extended track's final loop section based on the fade out parameter
-        final_loop = self.mlaudio.playback_audio[loop_start:extend_end_idx].copy()
-        if disable_fade_out:
-            final_loop = loop
+        if extended_count is not None:
+            if disable_fade_out:
+                n_full_loops = max(0, ceil(extended_count) - 1)
+                final_loop = loop
+            else:
+                loop_extended_length = round(extended_count * loop.shape[0])
+                n_full_loops = int(loop_extended_length // loop.shape[0])
+                remainder_samples = int(loop_extended_length % loop.shape[0])
+                if remainder_samples == 0 and n_full_loops > 0:
+                    n_full_loops -= 1
+                    remainder_samples = loop.shape[0]
+                final_loop = loop[:remainder_samples].copy()
         else:
-            samples_to_fade = min(
-                self.mlaudio.seconds_to_samples(fade_length), final_loop.shape[0]
+            loop_extended_length = (
+                self.mlaudio.seconds_to_samples(extended_length) - intro.shape[0]
             )
-            # Guard against x[-0:], which would select the whole section
+            # If the outro will be included, account for its length when calculating the new loop duration
+            if disable_fade_out:
+                loop_extended_length -= outro.shape[0]
+                n_full_loops = max(0, int(loop_extended_length // loop.shape[0]))
+                final_loop = loop
+            else:
+                n_full_loops = max(0, int(loop_extended_length // loop.shape[0]))
+                remainder_samples = max(
+                    0, int(loop_extended_length - n_full_loops * loop.shape[0])
+                )
+                if remainder_samples == 0 and n_full_loops > 0:
+                    n_full_loops -= 1
+                    remainder_samples = loop.shape[0]
+                final_loop = loop[:remainder_samples].copy()
+
+        if not disable_fade_out:
+            samples_to_fade = min(
+                self.mlaudio.seconds_to_samples(max(0.0, fade_length)),
+                final_loop.shape[0],
+            )
             if samples_to_fade > 0:
                 final_loop[-samples_to_fade:] = (
                     final_loop[-samples_to_fade:]
                     * np.linspace(1, 0, samples_to_fade)[:, np.newaxis]
                 )
 
-        # Format extended file name with its duration suffixed
-        extended_loop_length = final_loop.shape[0] + (
-            loop.shape[0] * (int(loop_factor))
-        )
+        # Calculate total extended audio length (needed for RF64 check and duration suffix)
+        extended_loop_length = final_loop.shape[0] + (loop.shape[0] * n_full_loops)
         extended_audio_length = (
             intro.shape[0]
             + extended_loop_length
             + (outro.shape[0] if disable_fade_out else 0)
         )
-        total_length_seconds = self.mlaudio.samples_to_seconds(extended_audio_length)
-        duration_sec = ceil(total_length_seconds%60)
-        duration_mins = int(total_length_seconds//60)
-        if duration_sec == 60:
-            duration_sec = 0
-            duration_mins += 1
-        extended_audio_length_fmt = (
-            f"{duration_mins:d}m{duration_sec:02d}s"
-        )
+
+        # Format extended file name with its duration or loop count suffixed
+        if extended_count is not None:
+            loop_count_display = (
+                ceil(extended_count) if disable_fade_out else extended_count
+            )
+            extended_audio_length_fmt = f"{loop_count_display:g}lp"
+        else:
+            total_length_seconds = self.mlaudio.samples_to_seconds(
+                extended_audio_length
+            )
+            duration_sec = ceil(total_length_seconds % 60)
+            duration_mins = int(total_length_seconds // 60)
+            if duration_sec == 60:
+                duration_sec = 0
+                duration_mins += 1
+            extended_audio_length_fmt = f"{duration_mins:d}m{duration_sec:02d}s"
         output_file_path = (
             f"{out_path}-extended-{extended_audio_length_fmt}.{format.lower()}"
         )
 
-        # Export with buffered write logic to avoid storing the entire extended audio in-memory
+        # Export with chunked buffered write logic to avoid storing the entire extended audio in-memory
+        # and to avoid libsndfile stack overflows on large single writes; upgrade >2 GiB WAVs to RF64
+        sf_format = _resolve_soundfile_format(
+            format, extended_audio_length, self.mlaudio.n_channels
+        )
         with soundfile.SoundFile(
             output_file_path,
             mode="w",
             samplerate=self.mlaudio.rate,
             channels=self.mlaudio.n_channels,
-            format=format,
+            format=sf_format,
         ) as sf:
-            dtype = str(self.mlaudio.playback_audio.dtype)
-            sf.buffer_write(intro.tobytes(order="C"), dtype)
-            for _ in range(int(loop_factor)):
-                sf.buffer_write(loop.tobytes(order="C"), dtype)
-            sf.buffer_write(final_loop.tobytes(order="C"), dtype)
+            _write_audio_chunks(sf, intro)
+            for _ in range(n_full_loops):
+                _write_audio_chunks(sf, loop)
+            _write_audio_chunks(sf, final_loop)
             if disable_fade_out:
-                sf.buffer_write(outro.tobytes(order="C"), dtype)
+                _write_audio_chunks(sf, outro)
 
-        self._copy_tags(output_file_path)
+        # TagLib does not support RF64 WAV files
+        if sf_format != "RF64":
+            self._copy_tags(output_file_path)
 
         return output_file_path
 
@@ -536,69 +642,118 @@ class MusicLooper:
         self,
         loop_start: int,
         loop_end: int,
-        loop_start_tag: str,
-        loop_end_tag: str,
+        loop_start_tag: Optional[str] = None,
+        loop_end_tag: Optional[str] = None,
         is_offset: Optional[bool] = None,
         output_dir: Optional[str] = None,
+        in_place: bool = False,
+        write_smpl: Optional[bool] = None,
         trim: bool = False,
         keep_after: int = 0,
-    ) -> Tuple[str]:
-        """Adds metadata tags of loop points to a copy of the source audio file.
-        For WAV files, the loop points are also written to the sampler (smpl) chunk.
+    ) -> Tuple[str, str]:
+        """Adds metadata tags of loop points to a copy of the source audio file (or in-place).
+
+        For WAV files, also writes a standard RIFF `smpl` chunk by default unless `write_smpl=False`.
 
         Args:
             loop_start (int): Loop start in samples.
             loop_end (int): Loop end in samples.
-            loop_start_tag (str): Name of the loop_start metadata tag.
-            loop_end_tag (str): Name of the loop_end metadata tag.
+            loop_start_tag (str, optional): Name of the loop_start metadata tag.
+            loop_end_tag (str, optional): Name of the loop_end metadata tag.
             is_offset (bool, optional): Export second tag as relative length / absolute end. Defaults to auto-detecting based on tag name.
-            output_dir (str, optional): Path to the output directory. Defaults to the same diretcory as the source audio file.
-            trim (bool, optional): Also losslessly cut the tagged copy `keep_after` samples after the loop end (see `trim`). Defaults to False.
+            output_dir (str, optional): Path to the output directory. Defaults to the same directory as the source audio file. Ignored when `in_place=True`.
+            in_place (bool, optional): If True, write tags directly to the source file without creating a copy. Defaults to False.
+            write_smpl (bool, optional): If True, write a WAV RIFF `smpl` chunk; if False, skip it; if None, automatically write it for WAV files.
+            trim (bool, optional): Also losslessly cut the tagged copy `keep_after` samples after the loop end (see `trim`). Cannot be combined with `in_place`. Defaults to False.
             keep_after (int, optional): Number of samples to keep after the loop end when trimming. Defaults to 0.
 
         Raises:
-            ValueError: if `trim` is set and the source file does not support lossless trimming.
+            ValueError: if the tag names or `write_smpl` do not suit the file, if `trim` is combined with `in_place`,
+            or if `trim` is set and the source file does not support lossless trimming.
         """
-        # Workaround for taglib import issues on Apple silicon devices
-        # Import taglib only when needed to isolate ImportErrors
-        import taglib
-            
-        if output_dir is None:
-            output_dir = os.path.dirname(os.path.abspath(self.mlaudio.filepath))
+        has_tag_names = loop_start_tag is not None and loop_end_tag is not None
+        if (loop_start_tag is None) != (loop_end_tag is None):
+            raise ValueError(
+                "Both loop_start_tag and loop_end_tag must be provided together."
+            )
 
-        track_name, file_extension = os.path.splitext(self.mlaudio.filename)
+        wav_file = is_wav_file(self.mlaudio.filepath)
+        should_write_smpl = wav_file if write_smpl is None else write_smpl
 
-        exported_file_path = os.path.join(
-            output_dir, f"{track_name}-tagged{file_extension}"
-        )
-        if trim:
-            self._trim_to(exported_file_path, loop_end, keep_after)
+        if write_smpl is True and not wav_file:
+            raise ValueError(
+                f'Cannot write WAV smpl chunk to non-WAV file "{self.mlaudio.filename}".'
+            )
+
+        if not has_tag_names and not should_write_smpl:
+            raise ValueError(
+                "Must specify loop_start_tag and loop_end_tag for non-WAV files "
+                "(or use a WAV file to write a smpl chunk)."
+            )
+
+        if in_place and trim:
+            raise ValueError(
+                "Trimming is not supported when tagging in place, since it would cut the source file itself."
+            )
+
+        if in_place:
+            exported_file_path = self.mlaudio.filepath
         else:
-            shutil.copyfile(self.mlaudio.filepath, exported_file_path)
+            if output_dir is None:
+                output_dir = os.path.dirname(os.path.abspath(self.mlaudio.filepath))
 
-        # Handle LOOPLENGTH tag
-        loop_end_tag_value = loop_end - loop_start if self._end_tag_is_offset(loop_end_tag, is_offset) else loop_end
+            track_name, file_extension = os.path.splitext(self.mlaudio.filename)
 
-        with taglib.File(exported_file_path, save_on_exit=True) as audio_file:
-            audio_file.tags[loop_start_tag] = [str(loop_start)]
-            audio_file.tags[loop_end_tag] = [str(loop_end_tag_value)]
+            exported_file_path = os.path.join(
+                output_dir, f"{track_name}-tagged{file_extension}"
+            )
+            if trim:
+                self._trim_to(exported_file_path, loop_end, keep_after)
+            else:
+                shutil.copyfile(self.mlaudio.filepath, exported_file_path)
+
+        tag_loop_end = loop_end
+
+        if has_tag_names:
+            # Workaround for taglib import issues on Apple silicon devices
+            # Import taglib only when needed to isolate ImportErrors
+            import taglib
+
+            # Handle LOOPLENGTH tag
+            if self._end_tag_is_offset(loop_end_tag, is_offset):
+                tag_loop_end = loop_end - loop_start
+
+            with taglib.File(exported_file_path, save_on_exit=True) as audio_file:
+                audio_file.tags[loop_start_tag] = [str(loop_start)]
+                audio_file.tags[loop_end_tag] = [str(tag_loop_end)]
 
         # Game engines and samplers read the loop points of WAV files from their sampler chunk
         # (written after the tags, so that saving the tags cannot affect it)
-        if soundfile.info(exported_file_path).format in ("WAV", "WAVEX"):
-            write_smpl_loop(exported_file_path, loop_start, loop_end, self.mlaudio.rate)
+        if should_write_smpl:
+            write_wav_smpl(
+                exported_file_path,
+                loop_start,
+                loop_end,
+                self.mlaudio.rate,
+            )
 
-        return str(loop_start), str(loop_end_tag_value)
+        return str(loop_start), str(tag_loop_end)
 
 
-    def read_tags(self, loop_start_tag: str, loop_end_tag: str, is_offset: Optional[bool] = None) -> Tuple[int, int]:
+    def read_tags(
+        self,
+        loop_start_tag: Optional[str] = None,
+        loop_end_tag: Optional[str] = None,
+        is_offset: Optional[bool] = None,
+    ) -> Tuple[int, int]:
         """Reads the tags provided from the file and returns the read loop points.
-        If both tag names are None, they are auto-detected, and a WAV file without loop tags
-        has its loop points read from its sampler (smpl) chunk instead.
+
+        When `loop_start_tag` and `loop_end_tag` are both None, the tag names are auto-detected,
+        and a WAV file without loop tags has its loop points read from its RIFF `smpl` chunk instead.
 
         Args:
-            loop_start_tag (str): The name of the metadata tag containing the loop_start value
-            loop_end_tag (str): The name of the metadata tag containing the loop_end value
+            loop_start_tag (str, optional): The name of the metadata tag containing the loop_start value
+            loop_end_tag (str, optional): The name of the metadata tag containing the loop_end value
             is_offset (bool, optional): Parse second tag as relative length / absolute end. Defaults to auto-detecting based on tag name.
 
         Returns:
@@ -606,13 +761,14 @@ class MusicLooper:
         """
         try:
             return self._read_loop_tags(loop_start_tag, loop_end_tag, is_offset)
-        except ValueError:
-            smpl_loop = read_smpl_loop(self.filepath) if loop_start_tag is None and loop_end_tag is None else None
-            if smpl_loop is None:
-                raise
-            return smpl_loop
+        except (ValueError, OSError):
+            if loop_start_tag is None and loop_end_tag is None and is_wav_file(self.filepath):
+                smpl_points = read_wav_smpl(self.filepath)
+                if smpl_points is not None:
+                    return min(smpl_points), max(smpl_points)
+            raise
 
-    def _read_loop_tags(self, loop_start_tag: str, loop_end_tag: str, is_offset: Optional[bool] = None) -> Tuple[int, int]:
+    def _read_loop_tags(self, loop_start_tag: Optional[str], loop_end_tag: Optional[str], is_offset: Optional[bool] = None) -> Tuple[int, int]:
         # Workaround for taglib import issues on Apple silicon devices
         # Import taglib only when needed to isolate ImportErrors
         import taglib

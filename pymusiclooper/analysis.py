@@ -5,23 +5,50 @@ from typing import List, Optional, Tuple
 
 import librosa
 import numpy as np
-import scipy.signal
 from numba import njit
 
 from pymusiclooper.audio import MLAudio
 from pymusiclooper.exceptions import LoopNotFoundError
 
+# Boundary loudness-jump penalty parameters (true A-weighted dB over ~200 ms)
+_BOUNDARY_LOUDNESS_WINDOW_S = 0.20
+_BOUNDARY_LOUDNESS_PENALTY_CAP = 0.08
+_BOUNDARY_LOUDNESS_REF_DB = 3.5
+
+# Macroscopic across-boundary loudness-cliff penalty (true A-weighted dB over ~1.0 s)
+# Catches loud-body -> quiet-intro cliffs that slip past 200 ms lookbehind matching.
+_MACRO_LOUDNESS_WINDOW_S = 1.0
+_MACRO_LOUDNESS_PENALTY_CAP = 0.12
+_MACRO_LOUDNESS_REF_DB = 5.0
+
+# Small bidirectional continuity blend so mid-loop transitions matching on both
+# sides outscore one-sided cold-start / partial-phrase matches without
+# penalizing unique-intro or fade-out tracks.
+_BIDIRECTIONAL_BLEND_WEIGHT = 0.03
+
+# Fallback sample-level transition crackle penalty (applied after transition
+# refinement if an audible step or slope-kink discontinuity still remains).
+_CRACKLE_PENALTY_CAP = 0.05
+_CRACKLE_REF_EXCESS = 0.15
+_CRACKLE_CONTEXT_SAMPLES = 64
+
+# Proximity window (in seconds) for deduplicating exact and near-identical
+# loop candidates after transition refinement (applies to beat-tracked,
+# approximate, and brute-force searches).
+_DEDUP_PROXIMITY_S = 0.05
+
 
 @dataclass
 class LoopPair:
     """A data class that encapsulates the loop point related data.
-    Contains:
-        loop_start: int (exact loop start position in samples)
-        loop_end: int (exact loop end position in samples)
-        note_distance: float
-        loudness_difference: float
-        score: float. Defaults to 0.
-        from_metadata: bool (loop points were read from the file's metadata tags instead of being detected). Defaults to False.
+
+    Attributes:
+        loop_start (int): Exact loop start position in samples.
+        loop_end (int): Exact loop end position in samples.
+        note_distance (float): Spectral note distance between loop points.
+        loudness_difference (float): A-weighted peak loudness difference in dB between loop points.
+        score (float): Overall loop quality score in `[0, 1]`, combining bidirectional weighted chroma cosine similarity with penalties for boundary loudness jumps and residual sample-level transition crackles. Defaults to 0.
+        from_metadata (bool): Whether the loop points were read from the file's metadata tags instead of being detected (their similarity metrics are then nominal). Defaults to False.
     """
 
     _loop_start_frame_idx: int
@@ -59,7 +86,7 @@ def find_best_loop_points(
         LoopNotFoundError: raised in case no loops were found
 
     Returns:
-        List[LoopPair]: A list of `LoopPair` objects containing the loop points related data. See the `LoopPair` class for more info.
+        List[LoopPair]: A list of deduplicated, transition-refined `LoopPair` objects ordered by loop quality. See the `LoopPair` class for more info.
     """
     runtime_start = time.perf_counter()
     min_loop_duration = (
@@ -81,7 +108,7 @@ def find_best_loop_points(
     if approx_loop_start is not None and approx_loop_end is not None:
         # Skipping the unnecessary beat analysis (in this case) speeds up the analysis runtime by ~2x
         # and significantly reduces the total memory consumption
-        chroma, frame_loudness, _, _ = _analyze_audio(mlaudio, skip_beat_analysis=True)
+        chroma, frame_loudness, frame_power, _, _ = _analyze_audio(mlaudio, skip_beat_analysis=True)
         # Set bpm to a general average of 120
         bpm = 120.0
 
@@ -127,14 +154,14 @@ def find_best_loop_points(
         )
     elif brute_force:
         # Similarly skip beat analysis, as the results will not be used
-        chroma, frame_loudness, _, _ = _analyze_audio(mlaudio, skip_beat_analysis=True)
+        chroma, frame_loudness, frame_power, _, _ = _analyze_audio(mlaudio, skip_beat_analysis=True)
         bpm = 120.0
         beats = np.arange(start=0, stop=chroma.shape[-1], step=1, dtype=int)
         logging.info(f"Overriding number of frames to check with: {beats.size}")
         logging.info(f"Estimated iterations required using brute force: {int(beats.size*beats.size*(1-(min_loop_duration/chroma.shape[-1])))}")
         logging.info("**NOTICE** The program may appear frozen, but processing will continue in the background. This operation may take several minutes to complete.")
     else: # normal mode of operation
-        chroma, frame_loudness, bpm, beats = _analyze_audio(mlaudio)
+        chroma, frame_loudness, frame_power, bpm, beats = _analyze_audio(mlaudio)
         logging.info(f"Detected {beats.size} beats at {bpm:.0f} bpm")
 
     logging.info(
@@ -177,14 +204,12 @@ def find_best_loop_points(
         )
 
     filtered_candidate_pairs = _assess_and_filter_loop_pairs(
-        mlaudio, chroma, bpm, candidate_pairs, disable_pruning
+        mlaudio, chroma, bpm, candidate_pairs, disable_pruning, frame_power=frame_power
     )
 
-    # Set the exact loop start and end in samples. The frame-level points are refined by lining up
-    # the waveforms at the loop points, then choosing the seam where they differ the least;
-    # if the waveforms do not match well enough for that, each point is moved to its nearest zero crossing.
-    # Avoids audio popping/clicking while looping as much as possible.
-    mono_playback_audio = mlaudio.playback_audio.mean(axis=1)
+    # Set the exact loop start and end in samples and refine both endpoints
+    # jointly to eliminate sample-level amplitude steps and slope kinks
+    # across all channels.
     for pair in filtered_candidate_pairs:
         if mlaudio.trim_offset > 0:
             pair._loop_start_frame_idx = int(
@@ -193,23 +218,42 @@ def find_best_loop_points(
             pair._loop_end_frame_idx = int(
                 mlaudio.apply_trim_offset(pair._loop_end_frame_idx)
             )
-        pair.loop_start, pair.loop_end = _refine_loop_points(
+        pair.loop_start, pair.loop_end = refine_loop_transition(
             mlaudio.playback_audio,
-            mono_playback_audio,
             mlaudio.rate,
-            int(mlaudio.frames_to_samples(pair._loop_start_frame_idx)),
-            int(mlaudio.frames_to_samples(pair._loop_end_frame_idx)),
+            mlaudio.frames_to_samples(pair._loop_start_frame_idx),
+            mlaudio.frames_to_samples(pair._loop_end_frame_idx),
         )
+
+    # Penalize any residual sample-level crackle that transition refinement could not eliminate
+    playback_peak = float(np.max(np.abs(mlaudio.playback_audio)))
+    if playback_peak > 1e-8:
+        for pair in filtered_candidate_pairs:
+            crackle_excess = _transition_crackle_excess(
+                mlaudio.playback_audio,
+                playback_peak,
+                pair.loop_start,
+                pair.loop_end,
+            )
+            if crackle_excess > 0.0:
+                pair.score = max(0.0, pair.score - _crackle_penalty(crackle_excess))
+        filtered_candidate_pairs.sort(key=lambda x: x.score, reverse=True)
+
+    # Deduplicate exact and near-identical (loop_start, loop_end) candidates
+    # (e.g. adjacent frames converging during transition refinement or brute-force search)
+    filtered_candidate_pairs = _deduplicate_loop_pairs(
+        filtered_candidate_pairs,
+        tolerance_samples=max(1, int(round(_DEDUP_PROXIMITY_S * mlaudio.rate))),
+    )
+
+    # prefer longer loops for highly similar sequences
+    if len(filtered_candidate_pairs) > 1:
+        _prioritize_duration(filtered_candidate_pairs)
 
     if not filtered_candidate_pairs:
         raise LoopNotFoundError(
             f"No loop points found for {mlaudio.filename} with current parameters."
         )
-
-    # prefer longer loops for highly similar sequences
-    # (must run after the loop positions in samples are set, since it compares loop durations)
-    if len(filtered_candidate_pairs) > 1:
-        _prioritize_duration(filtered_candidate_pairs)
 
     logging.info(
         f"Filtered to {len(filtered_candidate_pairs)} best candidate loop points"
@@ -223,7 +267,7 @@ def find_best_loop_points(
 
 def _analyze_audio(
     mlaudio: MLAudio, skip_beat_analysis=False
-) -> Tuple[np.ndarray, np.ndarray, float, np.ndarray]:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, np.ndarray]:
     """Performs the main audio analysis required
 
     Args:
@@ -231,8 +275,9 @@ def _analyze_audio(
         skip_beat_analysis (bool, optional): Skips beat analysis if true and returns None for bpm and beats. Defaults to False.
 
     Returns:
-        Tuple[np.ndarray, np.ndarray, float, np.ndarray]: a tuple containing the (chroma spectrogram,
-        loudness of each frame (the maximum of the perceptually weighted power spectrogram in dB), tempo/bpm, frame indices of detected beats)
+        Tuple[np.ndarray, np.ndarray, np.ndarray, float, np.ndarray]: a tuple containing the (chroma spectrogram,
+        loudness of each frame (the peak of the A-weighted power spectrogram, in dB), linear A-weighted power of each frame
+        (see `_frame_power`), tempo/bpm, frame indices of detected beats)
     """
     # The full-resolution spectrograms are large (several GB for long tracks),
     # so each one is released as soon as the next, smaller, representation is computed from it
@@ -243,21 +288,22 @@ def _analyze_audio(
     chroma = librosa.feature.chroma_stft(
         S=S_power, sr=mlaudio.rate, tuning=_estimate_tuning(S_power, sr=mlaudio.rate)
     )
-    S_weighed = librosa.core.perceptual_weighting(
+    # `perceptual_weighting` already converts `S_power` to A-weighted decibels.
+    power_db = librosa.core.perceptual_weighting(
         S=S_power, frequencies=librosa.fft_frequencies(sr=mlaudio.rate)
     )
     del S_power
     mel_spectrogram = librosa.feature.melspectrogram(
-        S=S_weighed, sr=mlaudio.rate, n_mels=128, fmax=8000
+        S=power_db, sr=mlaudio.rate, n_mels=128, fmax=8000
     )
-    # Only the loudest bin of each frame is compared, and converting to dB preserves the order of the values,
-    # so the frame maxima are converted instead of the whole spectrogram (with the same reference: its median)
-    median_power = np.median(S_weighed)
-    frame_loudness = librosa.power_to_db(S_weighed.max(axis=0), ref=lambda _: median_power)
-    del S_weighed
+    # Only the loudest bin of each frame and the total power of each frame are compared,
+    # so the frame-level values are kept instead of the whole spectrogram
+    frame_loudness = power_db.max(axis=0)
+    frame_power = _frame_power(power_db)
+    del power_db
 
     if skip_beat_analysis:
-        return chroma, frame_loudness, None, None
+        return chroma, frame_loudness, frame_power, None, None
 
     try:
         onset_env = librosa.onset.onset_strength(S=mel_spectrogram)
@@ -278,11 +324,11 @@ def _analyze_audio(
     except Exception as e:
         raise LoopNotFoundError(f"Beat analysis failed for \"{mlaudio.filename}\". Cannot continue.") from e
 
-    return chroma, frame_loudness, bpm, beats
+    return chroma, frame_loudness, frame_power, bpm, beats
 
 
-# Number of frames tracked at a time when estimating the tuning, which bounds the memory it uses
-_TUNING_CHUNK_FRAMES = 4096
+# Number of frames processed at a time when estimating the tuning and the frame power, which bounds the memory they use
+_SPECTROGRAM_CHUNK_FRAMES = 4096
 
 
 def _estimate_tuning(S_power: np.ndarray, sr: float, bins_per_octave: int = 12) -> float:
@@ -302,8 +348,8 @@ def _estimate_tuning(S_power: np.ndarray, sr: float, bins_per_octave: int = 12) 
         float: The estimated tuning deviation, in fractions of a bin
     """
     pitches, magnitudes = [], []
-    for start in range(0, S_power.shape[-1], _TUNING_CHUNK_FRAMES):
-        pitch, magnitude = librosa.piptrack(S=S_power[:, start:start + _TUNING_CHUNK_FRAMES], sr=sr)
+    for start in range(0, S_power.shape[-1], _SPECTROGRAM_CHUNK_FRAMES):
+        pitch, magnitude = librosa.piptrack(S=S_power[:, start:start + _SPECTROGRAM_CHUNK_FRAMES], sr=sr)
         # Only frequencies > 0 are detected pitches
         detected = pitch > 0
         pitches.append(pitch[detected])
@@ -314,6 +360,17 @@ def _estimate_tuning(S_power: np.ndarray, sr: float, bins_per_octave: int = 12) 
     # Only the pitches with at least the median magnitude count
     threshold = np.median(magnitudes) if pitches.size else 0.0
     return librosa.pitch_tuning(pitches[magnitudes >= threshold], bins_per_octave=bins_per_octave)
+
+
+def _frame_power(power_db: np.ndarray) -> np.ndarray:
+    """Computes the linear A-weighted power of each frame (float64), summed over the frequency bins,
+    from the A-weighted power spectrogram in dB. Converted in chunks of frames to bound the memory used."""
+    n_frames = power_db.shape[-1]
+    frame_power = np.empty(n_frames, dtype=np.float64)
+    for start in range(0, n_frames, _SPECTROGRAM_CHUNK_FRAMES):
+        chunk = power_db[:, start:start + _SPECTROGRAM_CHUNK_FRAMES].astype(np.float64)
+        frame_power[start:start + _SPECTROGRAM_CHUNK_FRAMES] = np.sum(10.0 ** (chunk / 10.0), axis=0)
+    return frame_power
 
 
 @njit(cache=True)
@@ -332,7 +389,7 @@ def _find_candidate_pairs(
 
     Args:
         beat_chroma (np.ndarray): The chroma of each beat frame (float32), in the shape `(n_beats, 12)`, C-contiguous
-        beat_loudness (np.ndarray): The loudness of each beat frame in dB (float32), in the shape `(n_beats,)`
+        beat_loudness (np.ndarray): The A-weighted peak loudness of each beat frame in dB (float32), in the shape `(n_beats,)`
         beats (np.ndarray): The frame indices of detected beats
         min_loop_duration (int): Minimum loop duration (in frames)
         max_loop_duration (int): Maximum loop duration (in frames)
@@ -346,11 +403,10 @@ def _find_candidate_pairs(
     ## Mainly found through trial and error,
     ## higher values typically result in the inclusion of musically unrelated beats/notes
     ACCEPTABLE_NOTE_DEVIATION = 0.0875
-    ## Since the loudness comparison takes the loudest bin of perceptually weighted power frames in dB,
-    ## the difference should be imperceptible (ideally, close to 0)
-    ## Based on trial and error, values higher than ~0.5 have a perceptible
-    ## difference in loudness
-    ACCEPTABLE_LOUDNESS_DIFFERENCE = 0.5
+    ## Maximum A-weighted peak loudness difference in true decibels (3.5 dB).
+    ## Calibrated against the legacy double-dB threshold (0.5), which admitted
+    ## ~3.0-4.0 dB of true A-weighted loudness difference on normalized music.
+    ACCEPTABLE_LOUDNESS_DIFFERENCE = 3.5
 
     n_beats, n_pitch_classes = beat_chroma.shape
 
@@ -400,6 +456,7 @@ def _assess_and_filter_loop_pairs(
     bpm: float,
     candidate_pairs: List[LoopPair],
     disable_pruning: bool = False,
+    frame_power: Optional[np.ndarray] = None,
 ) -> List[LoopPair]:
     """Assigns the scores to each loop pair and prunes the list of candidate loop pairs
 
@@ -409,6 +466,7 @@ def _assess_and_filter_loop_pairs(
         bpm (float): The estimated bpm/tempo of the track
         candidate_pairs (List[LoopPair]): The list of candidate loop pairs found
         disable_pruning (bool, optional): Returns all the candidate loop points without filtering. Defaults to False.
+        frame_power (np.ndarray, optional): Linear A-weighted power of each frame (see `_frame_power`) used for boundary loudness-jump penalties. Defaults to None.
 
     Returns:
         List[LoopPair]: A scored and filtered list of valid loop candidate pairs
@@ -430,6 +488,16 @@ def _assess_and_filter_loop_pairs(
 
     weights = _weights(test_offset, start=max(2, test_offset // num_test_beats), stop=1)
 
+    loudness_csum = (
+        _boundary_loudness_csum(frame_power) if frame_power is not None else None
+    )
+    boundary_window_frames = max(
+        2, int(mlaudio.seconds_to_frames(_BOUNDARY_LOUDNESS_WINDOW_S))
+    )
+    macro_window_frames = max(
+        4, int(mlaudio.seconds_to_frames(_MACRO_LOUDNESS_WINDOW_S))
+    )
+
     pair_score_list = [
         _calculate_loop_score(
             int(pair._loop_start_frame_idx),
@@ -437,10 +505,14 @@ def _assess_and_filter_loop_pairs(
             chroma,
             test_duration=test_offset,
             weights=weights,
+            loudness_csum=loudness_csum,
+            boundary_window_frames=boundary_window_frames,
+            fallback_db=pair.loudness_difference,
+            macro_window_frames=macro_window_frames,
         )
         for pair in pruned_candidate_pairs
     ]
-    # Add cosine similarity as score
+    # Assign loop transition scores
     for pair, score in zip(pruned_candidate_pairs, pair_score_list):
         pair.score = score
 
@@ -455,7 +527,7 @@ def _prune_candidates(
     candidate_pairs: List[LoopPair],
     keep_top_notes: float = 75,
     keep_top_loudness: float = 50,
-    acceptable_loudness=0.25,
+    acceptable_loudness: float = 2.0,
 ) -> List[LoopPair]:
     db_diff_array = np.array([pair.loudness_difference for pair in candidate_pairs])
     note_dist_array = np.array([pair.note_distance for pair in candidate_pairs])
@@ -514,15 +586,135 @@ def _prioritize_duration(pair_list: List[LoopPair]) -> List[LoopPair]:
         pair_list.insert(0, pair_list.pop(duration_argmax))
 
 
+def _boundary_loudness_csum(frame_power: np.ndarray) -> np.ndarray:
+    """Computes a 1D float64 cumulative sum of per-frame linear A-weighted energy (see `_frame_power`)."""
+    return np.cumsum(np.insert(np.asarray(frame_power, dtype=np.float64), 0, 0.0))
+
+
+def _window_mean_db(loudness_csum: np.ndarray, start: int, end: int) -> Optional[float]:
+    n = loudness_csum.shape[0] - 1
+    start = max(0, min(n, start))
+    end = max(start, min(n, end))
+    if end <= start:
+        return None
+    mean_power = (loudness_csum[end] - loudness_csum[start]) / (end - start)
+    return float(10.0 * np.log10(max(mean_power, 1e-12)))
+
+
+def _boundary_loudness_diff_db(
+    b1: int,
+    b2: int,
+    loudness_csum: np.ndarray,
+    window_frames: int,
+    use_lookahead: bool,
+    fallback_db: float = 0.0,
+) -> float:
+    """Measures the perceptual A-weighted broadband loudness jump (in dB) across
+    a short window adjacent to the loop boundary in the chosen direction."""
+    n = loudness_csum.shape[0] - 1
+    min_avail = max(1, window_frames // 2)
+
+    d_post: Optional[float] = None
+    if (n - b2) >= min_avail and (n - b1) >= min_avail:
+        l1 = _window_mean_db(loudness_csum, b1, b1 + window_frames)
+        l2 = _window_mean_db(loudness_csum, b2, b2 + window_frames)
+        if l1 is not None and l2 is not None:
+            d_post = abs(l1 - l2)
+
+    d_pre: Optional[float] = None
+    if b1 >= min_avail and b2 >= min_avail:
+        l1 = _window_mean_db(loudness_csum, b1 - window_frames, b1)
+        l2 = _window_mean_db(loudness_csum, b2 - window_frames, b2)
+        if l1 is not None and l2 is not None:
+            d_pre = abs(l1 - l2)
+
+    if use_lookahead:
+        if d_post is not None:
+            return d_post
+        if d_pre is not None:
+            return d_pre
+    else:
+        if d_pre is not None:
+            return d_pre
+        if d_post is not None:
+            return d_post
+    return float(fallback_db)
+
+
+def _loudness_jump_penalty(
+    jump_db: float,
+    max_penalty: float = _BOUNDARY_LOUDNESS_PENALTY_CAP,
+    ref_db: float = _BOUNDARY_LOUDNESS_REF_DB,
+) -> float:
+    """Quadratic bounded penalty for audible boundary loudness jumps.
+
+    Negligible below human JND (~0.5 dB) and capped at `max_penalty` once
+    `jump_db` reaches `ref_db`.
+    """
+    ratio = min(1.0, max(0.0, jump_db) / ref_db)
+    return max_penalty * (ratio * ratio)
+
+
+def _macro_loudness_cliff_db(
+    b1: int,
+    b2: int,
+    loudness_csum: np.ndarray,
+    window_frames: int,
+) -> float:
+    """Measures the macroscopic (~1 s) across-boundary loudness cliff at `b2 -> b1`
+    as `min(|L(b2 - W .. b2) - L(b1 .. b1 + W)|, |L(b2 .. b2 + W) - L(b1 .. b1 + W)|)`.
+
+    Taking the minimum of across-boundary (`d_cross`) and post-boundary (`d_post`) ensures:
+    - OST fade-outs (`b2` before outro fade) have `d_cross ~= 0 dB` (unpenalized).
+    - Synchronized quiet -> loud drops at both `b1` and `b2` have `d_post ~= 0 dB` (unpenalized).
+    - False loud-body -> quiet-intro cliffs have both `d_cross` and `d_post` large (penalized).
+    """
+    n = loudness_csum.shape[0] - 1
+    min_avail = max(1, window_frames // 2)
+    if (n - b1) < min_avail or b2 < min_avail:
+        return 0.0
+
+    l_s_post = _window_mean_db(loudness_csum, b1, b1 + window_frames)
+    l_e_pre = _window_mean_db(loudness_csum, b2 - window_frames, b2)
+    if l_s_post is None or l_e_pre is None:
+        return 0.0
+
+    d_cross = abs(l_e_pre - l_s_post)
+    if (n - b2) >= min_avail:
+        l_e_post = _window_mean_db(loudness_csum, b2, b2 + window_frames)
+        if l_e_post is not None:
+            return min(d_cross, abs(l_e_post - l_s_post))
+    return d_cross
+
+
+def _macro_loudness_cliff_penalty(
+    cliff_db: float,
+    max_penalty: float = _MACRO_LOUDNESS_PENALTY_CAP,
+    ref_db: float = _MACRO_LOUDNESS_REF_DB,
+) -> float:
+    """Quadratic bounded penalty for macroscopic (~1 s) loudness cliffs across a loop transition."""
+    ratio = min(1.0, max(0.0, cliff_db) / ref_db)
+    return max_penalty * (ratio * ratio)
+
+
 def _calculate_loop_score(
     b1: int,
     b2: int,
     chroma: np.ndarray,
     test_duration: int,
     weights: Optional[np.ndarray] = None,
+    loudness_csum: Optional[np.ndarray] = None,
+    boundary_window_frames: int = 0,
+    fallback_db: float = 0.0,
+    macro_window_frames: int = 0,
 ) -> float:
-    """Calculates the similarity of two sequences given the starting indices `b1` and `b2` for the period of the `test_duration` specified.
-        Returns the best score based on the cosine similarity of subsequent (or preceding) notes.
+    """Calculates the loop transition score for two frame indices `b1` and `b2` over `test_duration` frames.
+
+    Computes weighted chroma cosine similarity for both lookahead (subsequent) and lookbehind
+    (preceding) windows, optionally subtracts a bounded quadratic penalty for audible boundary
+    loudness jumps in each direction, blends the stronger and weaker directions to favor
+    bidirectional continuity, and optionally applies a macroscopic (~1 s) across-boundary
+    loudness-cliff penalty.
 
     Args:
         b1 (int): Frame index of the first beat to compare
@@ -530,9 +722,13 @@ def _calculate_loop_score(
         chroma (np.ndarray): The chroma spectrogram of the audio
         test_duration (int): How many frames along the chroma spectrogram to test.
         weights (np.ndarray, optional): If specified, will provide a weighted average of the note scores according to the weight array provided. Defaults to None.
+        loudness_csum (np.ndarray, optional): Cumulative sum of per-frame linear A-weighted energy. Defaults to None.
+        boundary_window_frames (int, optional): Short window length (in frames) for boundary loudness comparison. Defaults to 0.
+        fallback_db (float, optional): Fallback single-frame loudness difference in dB if both boundary windows are clipped. Defaults to 0.0.
+        macro_window_frames (int, optional): Macroscopic window length (in frames) for across-boundary loudness-cliff detection. Defaults to 0.
 
     Returns:
-        float: the weighted average of the cosine similarity of the notes along the tested region
+        float: Combined loop transition score in `[0, 1]`
     """
     lookahead_score = _calculate_subseq_beat_similarity(
         b1, b2, chroma, test_duration, weights=weights
@@ -541,7 +737,43 @@ def _calculate_loop_score(
         b1, b2, chroma, -test_duration, weights=weights[::-1]
     )
 
-    return max(lookahead_score, lookbehind_score)
+    if loudness_csum is not None and boundary_window_frames > 0:
+        post_jump_db = _boundary_loudness_diff_db(
+            b1,
+            b2,
+            loudness_csum,
+            boundary_window_frames,
+            use_lookahead=True,
+            fallback_db=fallback_db,
+        )
+        pre_jump_db = _boundary_loudness_diff_db(
+            b1,
+            b2,
+            loudness_csum,
+            boundary_window_frames,
+            use_lookahead=False,
+            fallback_db=fallback_db,
+        )
+        lookahead_score = max(
+            0.0, lookahead_score - _loudness_jump_penalty(post_jump_db)
+        )
+        lookbehind_score = max(
+            0.0, lookbehind_score - _loudness_jump_penalty(pre_jump_db)
+        )
+
+    best_dir = max(lookahead_score, lookbehind_score)
+    other_dir = min(lookahead_score, lookbehind_score)
+    score = (
+        (1.0 - _BIDIRECTIONAL_BLEND_WEIGHT) * best_dir
+        + _BIDIRECTIONAL_BLEND_WEIGHT * other_dir
+    )
+    if loudness_csum is not None and macro_window_frames > 0:
+        cliff_db = _macro_loudness_cliff_db(
+            b1, b2, loudness_csum, macro_window_frames
+        )
+        if cliff_db > 0.0:
+            score = max(0.0, score - _macro_loudness_cliff_penalty(cliff_db))
+    return score
 
 
 def _calculate_subseq_beat_similarity(
@@ -581,6 +813,9 @@ def _calculate_subseq_beat_similarity(
         max_offset = min(b1_end - b1_start, b2_end - b2_start)
         b1_end, b2_end = (b1_start + max_offset, b2_start + max_offset)
 
+    if max_offset == 0:
+        return 0.0
+
     dot_prod = np.einsum(
         "ij,ij->j", chroma[..., b1_start:b1_end], chroma[..., b2_start:b2_end]
     )
@@ -589,127 +824,44 @@ def _calculate_subseq_beat_similarity(
     cosine_sim = dot_prod / (np.maximum(b1_norm * b2_norm, 1e-10))
 
     if max_offset < test_length:
-        # Pad the missing frames on the side farthest from the loop point:
-        # after the tested frames when looking ahead, before them when looking behind
-        missing_frames = test_length - max_offset
-        pad_width = (missing_frames, 0) if test_end_offset < 0 else (0, missing_frames)
-        return np.average(
-            np.pad(cosine_sim, pad_width=pad_width, mode="constant", constant_values=0),
-            weights=weights,
+        # Avoid penalizing valid loop points near track boundaries where the
+        # comparison window is clipped by start/end of audio, while still
+        # guarding against tiny boundary fragments (< 25% of test_length)
+        # receiving spurious high scores.
+        min_frames = max(1, test_length // 4)
+        is_lookbehind = test_end_offset < 0
+        if max_offset >= min_frames:
+            eff_weights = (
+                None
+                if weights is None
+                else (weights[-max_offset:] if is_lookbehind else weights[:max_offset])
+            )
+            return float(np.average(cosine_sim, weights=eff_weights))
+
+        pad_len = min_frames - max_offset
+        pad_width = (pad_len, 0) if is_lookbehind else (0, pad_len)
+        eff_weights = (
+            None
+            if weights is None
+            else (weights[-min_frames:] if is_lookbehind else weights[:min_frames])
+        )
+        return float(
+            np.average(
+                np.pad(
+                    cosine_sim,
+                    pad_width=pad_width,
+                    mode="constant",
+                    constant_values=0,
+                ),
+                weights=eff_weights,
+            )
         )
     else:
-        return np.average(cosine_sim, weights=weights)
+        return float(np.average(cosine_sim, weights=weights))
 
 
 def _weights(length: int, start: int = 100, stop: int = 1):
     return np.geomspace(start, stop, num=length)
-
-
-# STFT hop length used by the analysis (librosa's default); frame-level loop points are only this precise
-_HOP_LENGTH = 512
-# How far (in samples) the loop end may be moved to line up the waveforms
-_ALIGNMENT_SEARCH_RADIUS = 2 * _HOP_LENGTH
-# Length of the audio compared on each side of the loop points when aligning them (in seconds)
-_ALIGNMENT_HALF_WINDOW = 0.075
-# Below this correlation, the audio around the loop points does not match well enough
-# for lining up the waveforms to be reliable (found by comparing both methods on real tracks)
-_MIN_ALIGNMENT_CORRELATION = 0.3
-
-
-def _refine_loop_points(
-    audio: np.ndarray, mono_audio: np.ndarray, rate: int, loop_start: int, loop_end: int
-) -> Tuple[int, int]:
-    """Refines frame-level loop points to exact sample positions.
-
-    Lines up the waveforms at the loop points, then picks the seam where they differ the least.
-    If the waveforms do not match well enough, each point is moved to its nearest zero crossing instead.
-
-    Args:
-        audio (np.ndarray): Playback audio, in the shape `(samples, n_channels)`
-        mono_audio (np.ndarray): The playback audio mixed down to mono, in the shape `(samples,)`
-        rate (int): Sample rate of the audio
-        loop_start (int): Approximate loop start in samples
-        loop_end (int): Approximate loop end in samples
-
-    Returns:
-        Tuple[int, int]: The refined (loop_start, loop_end)
-    """
-    aligned_loop_end, correlation = _align_loop_end(mono_audio, rate, loop_start, loop_end)
-    if correlation >= _MIN_ALIGNMENT_CORRELATION:
-        return _best_seam(audio, rate, loop_start, aligned_loop_end)
-    return (
-        nearest_zero_crossing(audio, rate, loop_start),
-        nearest_zero_crossing(audio, rate, loop_end),
-    )
-
-
-def _align_loop_end(mono_audio: np.ndarray, rate: int, loop_start: int, loop_end: int) -> Tuple[int, float]:
-    """Moves the loop end (within `_ALIGNMENT_SEARCH_RADIUS` samples) to where the waveform around it best matches
-    the waveform around the loop start, using normalized cross-correlation.
-
-    Args:
-        mono_audio (np.ndarray): Mono playback audio, in the shape `(samples,)`
-        rate (int): Sample rate of the audio
-        loop_start (int): Loop start in samples
-        loop_end (int): Approximate loop end in samples
-
-    Returns:
-        Tuple[int, float]: The aligned loop end, and the correlation of the waveforms at that point (-1 to 1).
-        The correlation is 0 if there was not enough audio around the loop points to compare.
-    """
-    # The loop end must stay after the loop start
-    radius = min(_ALIGNMENT_SEARCH_RADIUS, loop_end - loop_start - 1)
-    half_window = int(_ALIGNMENT_HALF_WINDOW * rate)
-    n_samples = mono_audio.shape[0]
-
-    # Compare as much audio as available on each side, up to half_window
-    before = min(half_window, loop_start, loop_end - radius)
-    after = min(half_window, n_samples - loop_start, n_samples - loop_end - radius)
-    if radius < 0 or before + after < _HOP_LENGTH:
-        return loop_end, 0.0
-
-    reference = mono_audio[loop_start - before:loop_start + after].astype(np.float64)
-    search = mono_audio[loop_end - before - radius:loop_end + after + radius].astype(np.float64)
-
-    # correlation[i] compares the reference with the search window shifted by (i - radius) samples
-    correlation = scipy.signal.correlate(search, reference, mode="valid", method="fft")
-    cumulative_energy = np.concatenate(([0.0], np.cumsum(search**2)))
-    window_energy = cumulative_energy[reference.size:] - cumulative_energy[:-reference.size]
-    normalized = correlation / np.sqrt(np.maximum(window_energy * np.dot(reference, reference), 1e-20))
-
-    best = int(np.argmax(normalized))
-    return loop_end + best - radius, float(normalized[best])
-
-
-def _best_seam(audio: np.ndarray, rate: int, loop_start: int, loop_end: int) -> Tuple[int, int]:
-    """Shifts both loop points by the same amount (keeping the loop length) to where the waveforms at the
-    loop start and loop end differ the least, within +/-5ms. The difference at the jump is what causes clicks.
-
-    Args:
-        audio (np.ndarray): Playback audio, in the shape `(samples, n_channels)`
-        rate (int): Sample rate of the audio
-        loop_start (int): Loop start in samples
-        loop_end (int): Loop end in samples
-
-    Returns:
-        Tuple[int, int]: The shifted (loop_start, loop_end)
-    """
-    radius = max(1, rate // 200)
-    # Compare the two samples before and after each point
-    offsets = np.arange(-2, 2)
-    lowest_shift = max(-radius, -(loop_start + offsets[0]))
-    highest_shift = min(radius, audio.shape[0] - 1 - (loop_end + offsets[-1]))
-    if lowest_shift > highest_shift:
-        return loop_start, loop_end
-
-    shifts = np.arange(lowest_shift, highest_shift + 1)
-    idx = shifts[:, np.newaxis] + offsets[np.newaxis, :]
-    difference = np.abs(audio[loop_start + idx] - audio[loop_end + idx]).sum(axis=(1, 2))
-    # Prefer the smallest shift among equally good ones
-    difference += 1e-6 * np.abs(shifts)
-
-    shift = int(shifts[np.argmin(difference)])
-    return loop_start + shift, loop_end + shift
 
 
 @njit(cache=True)
@@ -735,6 +887,7 @@ def nearest_zero_crossing(audio: np.ndarray, rate: int, sample_idx: int) -> int:
     # https://github.com/audacity/audacity/blob/057bf4ee6f71962cd8ecc6dbccf0852695340758/src/menus/SelectMenus.cpp#L30
     # Original credit goes to the Audacity team and contributors
     n_channels = audio.shape[1]
+    sample_idx = min(max(0, sample_idx), audio.shape[0] - 1)
 
     # Window is 1/100th of a second
     window_size = int(max(1, rate / 100))
@@ -778,3 +931,294 @@ def nearest_zero_crossing(audio: np.ndarray, rate: int, sample_idx: int) -> int:
         return sample_idx
 
     return int(sample_idx + argmin - offset + offset_correction)
+
+
+@njit(cache=True)
+def _transition_discontinuity_cost(audio: np.ndarray, s: int, e: int) -> float:
+    """Computes worst-channel transition discontinuity at `audio[e - 1] -> audio[s]`.
+
+    Combines 2nd-order finite-difference curvature impulse (`d2_transition`, which catches
+    both 0th-order amplitude steps and 1st-order slope kinks) with direct continuation
+    mismatch (`|y[s] - y[e]|` and `|y[s - 1] - y[e - 1]|`), which vanishes at exact
+    phase-locked waveform continuation without biasing toward 1-sample flat plateaus.
+    """
+    n_channels = audio.shape[1]
+    worst = 0.0
+    for c in range(n_channels):
+        ym2 = audio[e - 2, c]
+        ym1 = audio[e - 1, c]
+        ye = audio[e, c]
+        ysm1 = audio[s - 1, c]
+        y0 = audio[s, c]
+        yp1 = audio[s + 1, c]
+        d2_l = abs(y0 - 2.0 * ym1 + ym2)
+        d2_r = abs(yp1 - 2.0 * y0 + ym1)
+        d2 = d2_l if d2_l > d2_r else d2_r
+        cont = 0.5 * (abs(y0 - ye) + abs(ysm1 - ym1))
+        val = d2 + cont
+        if val > worst:
+            worst = val
+    return worst
+
+
+@njit(cache=True)
+def _refine_pair_joint(
+    audio: np.ndarray,
+    s_init: int,
+    e_init: int,
+    s_anchor: int,
+    e_anchor: int,
+    radius: int,
+    max_rel_drift: int,
+) -> Tuple[int, int]:
+    """Refines `(loop_start, loop_end)` jointly to minimize multi-channel transition
+    crackle while preserving loop duration and rhythmic alignment."""
+    n = audio.shape[0]
+    best_s = s_init
+    best_e = e_init
+    best_cost = 1e9
+
+    if best_e >= 2 and best_s >= 1 and best_s + 1 < n and best_e < n:
+        best_cost = _transition_discontinuity_cost(audio, best_s, best_e)
+
+    # 1. Equal-duration joint sweep around (s_init, e_init) preserving exact period
+    k_lo = max(-radius, 1 - s_init, 2 - e_init)
+    k_hi = min(radius, (n - 2) - s_init, (n - 1) - e_init)
+    denom_r = radius if radius > 1 else 1
+    for k in range(k_lo, k_hi + 1):
+        s = s_init + k
+        e = e_init + k
+        if e <= s:
+            continue
+        cost = _transition_discontinuity_cost(audio, s, e)
+        cost += 1e-4 * (abs(s - s_anchor) + abs(e - e_anchor)) / denom_r
+        if cost < best_cost:
+            best_cost = cost
+            best_s = s
+            best_e = e
+
+    # 2. If noticeable discontinuity remains, allow bounded relative adjustment
+    #    via coarse stride-4 + fine +/-4 paired search within +/- max_rel_drift.
+    if best_cost > 0.01:
+        s_lo = max(1, s_init - radius)
+        s_hi = min(n - 2, s_init + radius)
+        e_lo_global = max(2, e_init - radius)
+        e_hi_global = min(n - 1, e_init + radius)
+        base_dur = e_init - s_init
+        denom_d = max_rel_drift if max_rel_drift > 1 else 1
+
+        coarse_s = best_s
+        coarse_e = best_e
+        coarse_cost = best_cost
+
+        for s in range(s_lo, s_hi + 1, 4):
+            e_lo = max(e_lo_global, s + base_dur - max_rel_drift, s + 1)
+            e_hi = min(e_hi_global, s + base_dur + max_rel_drift)
+            for e in range(e_lo, e_hi + 1, 4):
+                cost = _transition_discontinuity_cost(audio, s, e)
+                cost += 2e-3 * abs((e - s) - base_dur) / denom_d
+                if cost < coarse_cost:
+                    coarse_cost = cost
+                    coarse_s = s
+                    coarse_e = e
+
+        fs_lo = max(s_lo, coarse_s - 4)
+        fs_hi = min(s_hi, coarse_s + 4)
+        fe_lo = max(e_lo_global, coarse_e - 4)
+        fe_hi = min(e_hi_global, coarse_e + 4)
+        for s in range(fs_lo, fs_hi + 1):
+            for e in range(fe_lo, fe_hi + 1):
+                if e <= s or abs((e - s) - base_dur) > max_rel_drift:
+                    continue
+                cost = _transition_discontinuity_cost(audio, s, e)
+                cost += 2e-3 * abs((e - s) - base_dur) / denom_d
+                if cost < best_cost:
+                    best_cost = cost
+                    best_s = s
+                    best_e = e
+
+    return int(best_s), int(best_e)
+
+
+def refine_loop_transition(
+    audio: np.ndarray,
+    rate: int,
+    start_sample: int,
+    end_sample: int,
+) -> Tuple[int, int]:
+    """Refines `(start_sample, end_sample)` jointly to minimize sample-level transition
+    crackle across all channels.
+
+    First performs sub-frame waveform phase alignment (within +/- 1 STFT hop) when
+    the waveforms around `start_sample` and `end_sample` are strongly correlated,
+    then searches a local +/- 5 ms neighborhood to minimize worst-channel 2nd-order
+    curvature impulses (capturing both 0th-order amplitude steps and 1st-order
+    slope kinks) and waveform continuation mismatch at the transition.
+
+    Args:
+        audio (np.ndarray): Playback audio array with shape `(samples, n_channels)`.
+        rate (int): Sample rate in Hz.
+        start_sample (int): Initial loop start sample index.
+        end_sample (int): Initial loop end sample index.
+
+    Returns:
+        Tuple[int, int]: Refined `(loop_start, loop_end)` sample indices.
+    """
+    n = audio.shape[0]
+    if n < 4:
+        s_clamped = min(max(0, int(start_sample)), max(0, n - 1))
+        e_clamped = min(max(0, int(end_sample)), max(0, n - 1))
+        return s_clamped, e_clamped
+
+    s0 = min(max(1, int(start_sample)), n - 2)
+    e0 = min(max(2, int(end_sample)), n - 1)
+    if e0 <= s0:
+        return s0, e0
+
+    # Stage 1: sub-frame waveform phase alignment via FFT cross-correlation (+/- 1 STFT hop)
+    max_lag = min(512, max(1, rate // 80))
+    half_win = min(512, s0, n - s0, e0 - max_lag, n - e0 - max_lag)
+    e_aligned = e0
+    if half_win >= 128:
+        tpl = np.mean(audio[s0 - half_win : s0 + half_win], axis=1).astype(np.float64)
+        src = np.mean(
+            audio[e0 - half_win - max_lag : e0 + half_win + max_lag], axis=1
+        ).astype(np.float64)
+        tpl -= np.mean(tpl)
+        tpl_norm = float(np.linalg.norm(tpl))
+        if tpl_norm > 1e-6:
+            tpl_len = tpl.shape[0]
+            n_fft = 1 << (src.shape[0] + tpl_len - 1).bit_length()
+            cc = np.fft.irfft(
+                np.fft.rfft(src, n_fft) * np.conj(np.fft.rfft(tpl, n_fft)), n_fft
+            )
+            valid_cc = cc[: 2 * max_lag + 1]
+            src_sq = np.cumsum(np.insert(src * src, 0, 0.0))
+            win_norms = np.sqrt(
+                np.maximum(
+                    src_sq[tpl_len : tpl_len + 2 * max_lag + 1]
+                    - src_sq[: 2 * max_lag + 1],
+                    1e-12,
+                )
+            )
+            corrs = valid_cc / (tpl_norm * win_norms)
+            best_idx = int(np.argmax(corrs))
+            if corrs[best_idx] >= 0.5:
+                lag = best_idx - max_lag
+                if e0 + lag > s0:
+                    e_aligned = e0 + lag
+
+    # Stage 2: joint multi-channel minimum-crackle transition search (+/- 5 ms radius, +/- 3 ms max relative drift)
+    radius = max(1, rate // 200)
+    max_rel_drift = max(1, (3 * rate) // 1000)
+    return _refine_pair_joint(audio, s0, e_aligned, s0, e0, radius, max_rel_drift)
+
+
+def _transition_crackle_excess(
+    audio: np.ndarray,
+    peak: float,
+    loop_start: int,
+    loop_end: int,
+    context_samples: int = _CRACKLE_CONTEXT_SAMPLES,
+) -> float:
+    """Measures peak-normalized excess 2nd-order finite-difference impulse at the
+    transition `audio[loop_end - 1] -> audio[loop_start]` above the local 95th-percentile
+    natural curvature across all channels.
+
+    Captures both 0th-order amplitude steps (pops) and 1st-order slope kinks
+    (zero-crossing crackles) while ignoring naturally bright/percussive material.
+    """
+    n, n_channels = audio.shape
+    if (
+        loop_end < 2
+        or loop_start < 1
+        or loop_start + 1 >= n
+        or loop_end >= n
+        or peak <= 1e-8
+    ):
+        return 0.0
+
+    inv_peak = 1.0 / peak
+    d2_left = (
+        np.abs(audio[loop_start] - 2.0 * audio[loop_end - 1] + audio[loop_end - 2])
+        * inv_peak
+    )
+    d2_right = (
+        np.abs(audio[loop_start + 1] - 2.0 * audio[loop_start] + audio[loop_end - 1])
+        * inv_peak
+    )
+    d2_transition = np.maximum(d2_left, d2_right)
+
+    e0 = max(0, loop_end - context_samples)
+    s1 = min(n, loop_start + context_samples)
+    nat_e = (
+        np.abs(np.diff(audio[e0:loop_end], n=2, axis=0)) * inv_peak
+        if (loop_end - e0) >= 3
+        else np.zeros((1, n_channels), dtype=np.float64)
+    )
+    nat_s = (
+        np.abs(np.diff(audio[loop_start:s1], n=2, axis=0)) * inv_peak
+        if (s1 - loop_start) >= 3
+        else np.zeros((1, n_channels), dtype=np.float64)
+    )
+    nat_p95 = np.percentile(np.vstack([nat_e, nat_s]), 95, axis=0)
+    return float(np.max(np.maximum(0.0, d2_transition - nat_p95)))
+
+
+def _crackle_penalty(
+    crackle_excess: float,
+    max_penalty: float = _CRACKLE_PENALTY_CAP,
+    ref_excess: float = _CRACKLE_REF_EXCESS,
+) -> float:
+    """Quadratic bounded penalty for residual sample-level transition crackle."""
+    ratio = min(1.0, max(0.0, crackle_excess) / ref_excess)
+    return max_penalty * (ratio * ratio)
+
+
+def _deduplicate_loop_pairs(
+    pair_list: List[LoopPair],
+    tolerance_samples: int = 0,
+) -> List[LoopPair]:
+    """Deduplicates exact and near-identical `(loop_start, loop_end)` pairs in
+    O(N) time using a 2D spatial grid, preserving the highest-scoring occurrence
+    from an already score-sorted `pair_list`.
+
+    Two pairs are considered duplicates if both `|s1 - s2| <= tolerance_samples`
+    and `|e1 - e2| <= tolerance_samples`.
+    """
+    if len(pair_list) <= 1:
+        return pair_list
+
+    if tolerance_samples <= 0:
+        seen = set()
+        kept: List[LoopPair] = []
+        for pair in pair_list:
+            key = (pair.loop_start, pair.loop_end)
+            if key not in seen:
+                seen.add(key)
+                kept.append(pair)
+        return kept
+
+    cell = tolerance_samples
+    grid: dict[Tuple[int, int], List[Tuple[int, int]]] = {}
+    kept = []
+    for pair in pair_list:
+        s = pair.loop_start
+        e = pair.loop_end
+        bx = s // cell
+        by = e // cell
+        is_dup = False
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for ks, ke in grid.get((bx + dx, by + dy), ()):
+                    if abs(s - ks) <= tolerance_samples and abs(e - ke) <= tolerance_samples:
+                        is_dup = True
+                        break
+                if is_dup:
+                    break
+            if is_dup:
+                break
+        if not is_dup:
+            grid.setdefault((bx, by), []).append((s, e))
+            kept.append(pair)
+    return kept

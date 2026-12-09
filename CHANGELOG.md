@@ -9,31 +9,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `trim` command: losslessly cut the audio a given number of samples (`--keep-after`, 100 by default) after the loop end, keeping the original format, bit depth and metadata (WAV, FLAC and Ogg Vorbis only). WAV and Ogg Vorbis files are cut without re-encoding
-- Interactive mode offers to trim WAV, FLAC and Ogg Vorbis files after the loop end once the loop is chosen (except when printing loop points to the terminal); with `tag`, a single tagged and trimmed copy is written
-- Loop points already stored in a file's metadata tags (e.g. LOOP_START/LOOP_END, LOOPSTART/LOOPLENGTH), or in a WAV file's sampler (`smpl`) chunk, are used as the first loop choice by all commands; `--ignore-tags` skips them
-- `--tags-only` option: use only the loop points stored in the files' metadata tags, skipping the (slower) loop analysis; files without valid loop tags are skipped
+- `trim` command: losslessly cut the audio a given number of samples (`--keep-after`, 100 by default) after the loop end, keeping the original format, bit depth and metadata (WAV, FLAC and Ogg Vorbis only). WAV and Ogg Vorbis files are cut without re-encoding. Supports the tag-reading options, e.g. `trim --read-tags` to trim already tagged files without analyzing them
+- Interactive mode offers to trim WAV, FLAC and Ogg Vorbis files after the loop end once the loop is chosen (except when printing loop points to the terminal, or tagging in place); with `tag`, a single tagged and trimmed copy is written
+- In interactive mode (and with `--alt-export-top`), a file's loop tags are listed as the first choice, followed by the detected loop points, instead of skipping the loop analysis
+- `tag --read-tags` writes the loop points already stored in a file (e.g. in LOOPSTART/LOOPLENGTH tags or a WAV `smpl` chunk) anew, e.g. under other tag names or to a `smpl` chunk, without analyzing the audio
 - Batch processing ends with a summary of the processed files (with loop points from their tags or detected ones), and of the skipped and failed files grouped by reason
-- `tag` also writes the loop points of WAV files to their sampler (`smpl`) chunk, which many game engines and samplers read
-- Test suite, run on Ubuntu and Windows with Python 3.10 and 3.13
+- `--tags-only` and `--ignore-tags` are accepted as aliases of `--read-tags` and `--no-read-tags`
+- Tests run on Ubuntu and Windows with Python 3.10 and 3.14
 
 ### Changed
 
-- Loop points are aligned at the sample level: the loop end is moved to where the waveforms at the two loop points line up, then both points are shifted to where they differ the least, avoiding the faint flam or phase smear of loops off by a few hundred samples (falls back to the nearest zero crossings when the waveforms do not match well enough)
+- Loop tags that do not fit in the audio are ignored with a warning (or reported as the reason a file was skipped, with `--read-tags`)
+- Writing a WAV `smpl` chunk keeps an existing sampler chunk's header, other loops and sampler-specific data; reading it uses the first forward loop
 - The chroma (pitch classes) used to compare the notes is computed with the audio's sample rate instead of librosa's default of 22050 Hz, which shifted the pitch classes of 48 kHz audio by ~1.5 semitones. This changes the best detected loop of some tracks, with no measurable effect on the loop quality overall
-- The candidate loop search is ~60x faster (much faster brute force), and the analysis uses about half the memory, with unchanged results
+- The candidate loop search is ~60x faster (much faster brute force), and the analysis uses about half the memory (only the loudness and power of each frame are kept from the A-weighted spectrogram), with unchanged results
 - Skipped and non-audio files are no longer logged as errors during batch processing (they are listed in the summary; `--verbose` still logs them)
+- Failing to copy the metadata tags to an exported file is logged as a warning instead of being silently ignored
 
 ### Fixed
 
 - Mono tracks were played and exported louder than the original
-- Longer loops were never preferred among near-identical scores
-- Loops starting in the first seconds of a track were underscored
-- Interactive mode discarded the choice made after `more`, `all` or `reset` and prompted again
-- `extend` with a fade length of 0 crashed
-- `export_tags()` without an output directory used the file path as the directory
 - The txt export message named `loop.txt` instead of `loops.txt`
 - Ctrl+C at the interactive prompt now exits cleanly on Windows
+
+
+## [3.8.0] - 2026-11-26
+
+### Added
+
+- Added joint multi-channel loop transition refinement (`refine_loop_transition`) combining sub-frame FFT cross-correlation phase alignment with a local minimum-discontinuity search to eliminate amplitude steps and slope-kink crackles across all channels.
+- Added a residual sample-level crackle penalty applied after transition refinement when an audible discontinuity remains.
+- Added a bounded boundary loudness-jump penalty (200 ms A-weighted broadband window) and bidirectional continuity blend to loop scoring, improving candidate ranking ([#80](https://github.com/arkrow/PyMusicLooper/issues/80)).
+- Added proximity deduplication (50 ms window) for exact and near-identical refined loop points across normal, approximate, and `--brute-force` modes.
+
+### Changed
+
+- Replaced redundant double-dB scaling in audio analysis with true A-weighted decibels and recalibrated loudness thresholds accordingly. `LoopPair.loudness_difference` (and the loudness column in interactive output / `--alt-export-top`) now reports true A-weighted dB values rather than compressed legacy values ([#80](https://github.com/arkrow/PyMusicLooper/issues/80)).
+
+### Fixed
+
+- Fixed boundary-window scoring in `_calculate_subseq_beat_similarity` so clipped lookahead/lookbehind windows near track start or end are no longer penalized with zero-padding when sufficient overlap exists, and fixed lookbehind padding direction for sub-threshold windows ([#80](https://github.com/arkrow/PyMusicLooper/issues/80)).
+- Fixed `_prioritize_duration` running before sample positions were populated, restoring preference for longer loops among near-tied top candidates.
+- Fixed choppy terminal audio playback (and NumPy 2.5+ `sounddevice` array-shape deprecation warnings) by switching `PlaybackHandler` to `RawOutputStream` with a fixed blocksize (`DEFAULT_BLOCKSIZE = 2048`).
+
+
+## [3.7.0] - 2026-11-20
+
+### Added
+
+- Added support for Python 3.14 (`>=3.10, <3.15`).
+- Added WAV RIFF `smpl` chunk support: `tag` automatically writes standard `smpl` loop chunks to `.wav` files (configurable via `--smpl/--no-smpl`, with `--tag-names` optional for WAVs), and tag reading falls back to `smpl` chunks when text tags are absent ([#61](https://github.com/arkrow/PyMusicLooper/issues/61)).
+- Added `--in-place` option to `tag` to write loop metadata directly to input files without creating copies ([#58](https://github.com/arkrow/PyMusicLooper/issues/58)).
+- Added `--loop-only` option to `split-audio` to export only the `-loop` section without `-intro` and `-outro` ([#56](https://github.com/arkrow/PyMusicLooper/issues/56)).
+- Added `--start-before-end` option to `play` (and `play-tagged`) to preview loop transitions quickly and configure interactive preview (`0p`) lead-in ([#57](https://github.com/arkrow/PyMusicLooper/issues/57)).
+- Added `--extended-count` option to `extend` to extend tracks by loop repetition count, based on @Splendide-Imaginarius's contribution in PR [#75](https://github.com/arkrow/PyMusicLooper/pull/75) ([#42](https://github.com/arkrow/PyMusicLooper/issues/42)).
+- Unified tag-reading options (`--read-tags/--no-read-tags`, `--tag-names`, `--tag-offset`) across `play`, `split-audio`, `extend`, and `export-points`, based on @Splendide-Imaginarius's contribution in PR [#68](https://github.com/arkrow/PyMusicLooper/pull/68) ([#67](https://github.com/arkrow/PyMusicLooper/issues/67)).
+- Added Sphinx + `sphinx-click` documentation setup in `docs/` for generating HTML docs, Unix man pages, and Python API reference ([#38](https://github.com/arkrow/PyMusicLooper/issues/38)).
+- Added cross-platform PyInstaller spec and GitHub Actions workflow to build standalone Windows and Linux executables on releases ([#51](https://github.com/arkrow/PyMusicLooper/issues/51), [#74](https://github.com/arkrow/PyMusicLooper/issues/74)).
+- Added a self-contained `pytest` test suite under `tests/`.
+
+### Changed
+
+- Deprecated `play-tagged` in favor of `play --read-tags` (kept as a backwards-compatible proxy) ([#67](https://github.com/arkrow/PyMusicLooper/issues/67)).
+- Switched package versioning to dynamic Git-tag versioning via `hatch-vcs`.
+- Updated dependencies and refreshed `uv.lock`, including `pytaglib>=3.1.0` ([#62](https://github.com/arkrow/PyMusicLooper/issues/62)) and `yt-dlp[default]>=2026.10.21` with `yt-dlp-ejs` ([#70](https://github.com/arkrow/PyMusicLooper/issues/70)).
+
+### Fixed
+
+- Fixed `libsndfile` crashes on large exports (notably OGG/Vorbis) by writing audio in fixed-size contiguous chunks in `export` and `extend` ([#35](https://github.com/arkrow/PyMusicLooper/issues/35), [#73](https://github.com/arkrow/PyMusicLooper/issues/73)).
+- Fixed the ~3h 06m 24s WAV duration limit in `extend` by automatically upgrading WAV outputs exceeding 2 GiB to `RF64` ([#46](https://github.com/arkrow/PyMusicLooper/issues/46)).
+- Suppressed noisy C-level `stderr` decoder warnings during audio loading without affecting `stdout` or `--debug` mode.
+- Fixed `MusicLooper.export_tags()` using the file path instead of its parent directory when `output_dir=None`.
+- Fixed interactive mode's `more`, `all`, and `reset` commands triggering a spurious invalid-input prompt.
+- Fixed sample bounds clamping in `nearest_zero_crossing` and allowed full-file loops (`loop_end == total_samples`) in `PlaybackHandler`.
+- Fixed Click 8.5+ compatibility in `play-tagged` and resolved `rich-click` 1.9+ markup deprecation warnings.
 
 
 ## [3.6.0] - 2025-11-01

@@ -1,26 +1,13 @@
-"""Chunk-level editing of WAV files: lossless trimming, and reading/writing loop points in the sampler (smpl) chunk.
+"""Chunk-level editing of WAV files: lossless trimming.
 
 Every chunk of the source file is copied verbatim, so everything stored besides the audio is kept as-is:
 the format chunk, tags (LIST/INFO and ID3 chunks), sampler loops (smpl), cue points, broadcast extension (bext), etc.
 When trimming, only the audio data chunk is shortened, and the sample count of the fact chunk (if any) and the RIFF size
-are updated.
-
-The sampler chunk is where many game engines, samplers and audio tools read the loop points of WAV files from.
+are updated. (Reading and writing the sampler chunk's loop points is in `wav_smpl`.)
 """
 
 import struct
-from typing import BinaryIO, List, NamedTuple, Optional, Tuple
-
-# Sampler chunk header: manufacturer, product, sample period (ns), MIDI unity note, MIDI pitch fraction,
-# SMPTE format, SMPTE offset, number of loops, size of the sampler-specific data following the loops
-_SMPL_HEADER_FORMAT = "9I"
-_SMPL_HEADER_SIZE = 36
-_SMPL_LOOP_COUNT_OFFSET = 28
-# Each loop: cue point ID, type, start, end (inclusive), fraction, play count (0 = infinite)
-_SMPL_LOOP_FORMAT = "6I"
-_SMPL_LOOP_SIZE = 24
-_SMPL_FORWARD_LOOP = 0
-_DEFAULT_MIDI_UNITY_NOTE = 60
+from typing import BinaryIO, List, NamedTuple, Tuple
 
 
 class _ChunkHeader(NamedTuple):
@@ -117,85 +104,3 @@ def trim_wav(src_filepath: str, dest_filepath: str, n_frames: int) -> int:
     _write_riff(dest_filepath, riff_id, endian, trimmed_chunks)
 
     return kept_frames
-
-
-def read_smpl_loop(filepath: str) -> Optional[Tuple[int, int]]:
-    """Reads the first forward loop of the WAV file's sampler (smpl) chunk.
-
-    Args:
-        filepath (str): Path to the audio file.
-
-    Returns:
-        Optional[Tuple[int, int]]: (loop_start, loop_end) in samples, with loop_end exclusive like PyMusicLooper's
-        (the smpl chunk's loop end is the last sample played). None if the file is not a WAV file or has no such loop.
-    """
-    with open(filepath, "rb") as f:
-        try:
-            _, endian = _read_riff_header(f)
-        except ValueError:
-            return None
-        smpl = next((chunk for chunk in _read_chunk_headers(f, endian) if chunk.chunk_id == b"smpl"), None)
-        if smpl is None or smpl.size < _SMPL_HEADER_SIZE:
-            return None
-        f.seek(smpl.offset)
-        smpl_data = f.read(smpl.size)
-
-    (n_loops,) = struct.unpack_from(f"{endian}I", smpl_data, _SMPL_LOOP_COUNT_OFFSET)
-    for loop_idx in range(n_loops):
-        loop_offset = _SMPL_HEADER_SIZE + loop_idx * _SMPL_LOOP_SIZE
-        if loop_offset + _SMPL_LOOP_SIZE > len(smpl_data):
-            break
-        _, loop_type, loop_start, loop_end, _, _ = struct.unpack_from(f"{endian}{_SMPL_LOOP_FORMAT}", smpl_data, loop_offset)
-        if loop_type == _SMPL_FORWARD_LOOP:
-            return loop_start, loop_end + 1
-    return None
-
-
-def write_smpl_loop(filepath: str, loop_start: int, loop_end: int, rate: int):
-    """Writes the loop points to the WAV file's sampler (smpl) chunk, in place, as an infinitely repeating forward loop.
-
-    An existing sampler chunk keeps everything but its first loop (its header, other loops and sampler-specific data);
-    otherwise, a new one is added.
-
-    Args:
-        filepath (str): Path to the WAV file.
-        loop_start (int): Loop start in samples.
-        loop_end (int): Loop end in samples (exclusive, like everywhere in PyMusicLooper).
-        rate (int): Sample rate of the audio, used for the sample period of a new sampler chunk.
-
-    Raises:
-        ValueError: if the file is not a RIFF/RIFX WAVE file.
-    """
-    riff_id, endian, chunks = _read_chunks(filepath)
-
-    smpl_idx = next((idx for idx, (chunk_id, _) in enumerate(chunks) if chunk_id == b"smpl"), None)
-    smpl_data = chunks[smpl_idx][1] if smpl_idx is not None else b""
-    has_header = len(smpl_data) >= _SMPL_HEADER_SIZE
-    n_loops = struct.unpack_from(f"{endian}I", smpl_data, _SMPL_LOOP_COUNT_OFFSET)[0] if has_header else 0
-    loop = struct.pack(f"{endian}{_SMPL_LOOP_FORMAT}", 0, _SMPL_FORWARD_LOOP, loop_start, loop_end - 1, 0, 0)
-
-    if has_header and n_loops >= 1 and len(smpl_data) >= _SMPL_HEADER_SIZE + _SMPL_LOOP_SIZE:
-        # Keep the first loop's cue point ID, which cue labels may refer to
-        first_loop_end = _SMPL_HEADER_SIZE + _SMPL_LOOP_SIZE
-        smpl_data = smpl_data[:_SMPL_HEADER_SIZE + 4] + loop[4:] + smpl_data[first_loop_end:]
-    elif has_header and n_loops == 0:
-        smpl_data = (
-            smpl_data[:_SMPL_LOOP_COUNT_OFFSET]
-            + struct.pack(f"{endian}I", 1)
-            + smpl_data[_SMPL_LOOP_COUNT_OFFSET + 4:_SMPL_HEADER_SIZE]
-            + loop
-            + smpl_data[_SMPL_HEADER_SIZE:]
-        )
-    else:
-        # New (or unreadable) sampler chunk
-        sample_period_ns = round(1e9 / rate)
-        smpl_data = struct.pack(
-            f"{endian}{_SMPL_HEADER_FORMAT}", 0, 0, sample_period_ns, _DEFAULT_MIDI_UNITY_NOTE, 0, 0, 0, 1, 0
-        ) + loop
-
-    if smpl_idx is None:
-        chunks.append((b"smpl", smpl_data))
-    else:
-        chunks[smpl_idx] = (b"smpl", smpl_data)
-
-    _write_riff(filepath, riff_id, endian, chunks)
