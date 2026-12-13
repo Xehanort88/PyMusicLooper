@@ -24,6 +24,19 @@ def run():
     return invoke
 
 
+def test_file_names_with_brackets_are_printed_verbatim(run, track_path, tmp_path):
+    # Brackets in file names must not be parsed as rich markup (e.g. "[overlap]" was dropped from the messages)
+    source_path = tmp_path / "track [overlap].wav"
+    shutil.copyfile(track_path, source_path)
+    MusicLooper(str(source_path)).export_tags(1000, 50000, "LOOP_START", "LOOP_END", in_place=True)
+
+    result = run("export-points", "--path", source_path)
+    assert 'Loop points for "track [overlap].wav"' in result.output
+
+    result = run("split-audio", "--path", source_path, "--loop-only", "--output-dir", tmp_path / "out")
+    assert '"track [overlap].wav" loop section' in result.output
+
+
 def test_version(run):
     result = run("--version")
     assert result.exit_code == 0

@@ -6,6 +6,7 @@ from collections import Counter
 from contextlib import contextmanager
 from typing import List, Literal, NamedTuple, Optional, Tuple
 
+from rich.markup import escape
 from rich.progress import MofNCompleteColumn, Progress, SpinnerColumn, TimeElapsedColumn
 from rich.table import Table
 
@@ -115,7 +116,7 @@ class LoopHandler:
         preview_looper = self.musiclooper
         total_candidates = len(self.loop_pair_list)
         _display_more_hint_msg = "\nEnter 'more' to display additional loop points, 'all' to display all of them, or 'reset' to display the default amount." if show_top < total_candidates else ""
-        rich_console.print(f"Processing: \"{self.filepath}\"")
+        rich_console.print(f"Processing: \"{self.filepath}\"", markup=False)
         _discovered_points_msg = f"Discovered loop points\n({min(show_top, total_candidates)}/{total_candidates} displayed)"
         table = Table(title=_discovered_points_msg, caption=_display_more_hint_msg)
         table.add_column("Index", justify="right", style="cyan", no_wrap=True)
@@ -382,10 +383,7 @@ class LoopExportHandler(LoopHandler):
                 "loop section" if self.loop_only else "intro/loop/outro sections"
             )
             message = f"Successfully exported \"{self.musiclooper.filename}\" {sections_desc} to \"{self.output_directory}\""
-            if self.batch_mode:
-                logging.info(message)
-            else:
-                rich_console.print(message)
+            self._report(message)
         # Usually: unknown file format specified; raised by soundfile
         except ValueError as e:
             self._report_error(e)
@@ -401,7 +399,7 @@ class LoopExportHandler(LoopHandler):
                 console=rich_console,
                 transient=True,
             )
-            progress.add_task(f"Exporting an extended version of {self.musiclooper.filename}...", total=None)
+            progress.add_task(f"Exporting an extended version of {escape(self.musiclooper.filename)}...", total=None)
             progress.start()
         try:
             output_path = self.musiclooper.extend(
@@ -419,7 +417,7 @@ class LoopExportHandler(LoopHandler):
                 logging.info(message)
             else:
                 progress.stop()
-                rich_console.print(message)
+                rich_console.print(message, markup=False)
         # Usually: unknown file format specified; raised by soundfile
         except ValueError as e:
             self._report_error(e)
@@ -454,10 +452,7 @@ class LoopExportHandler(LoopHandler):
                 output_dir=self.output_directory,
             )
             message = f'Successfully exported a trimmed version of "{self.musiclooper.filename}" to "{output_path}"'
-            if self.batch_mode:
-                logging.info(message)
-            else:
-                rich_console.print(message)
+            self._report(message)
         # Unsupported (lossy) source format
         except ValueError as e:
             self._report_error(e)
@@ -472,10 +467,7 @@ class LoopExportHandler(LoopHandler):
                 output_dir=self.output_directory,
             )
             message = f'Successfully added "{self.musiclooper.filename}" loop points to "{out_path}"'
-            if self.batch_mode:
-                logging.info(message)
-            else:
-                rich_console.print(message)
+            self._report(message)
 
     def stdout_export_runner(self, loop_start: int, loop_end: int):
         if self.alt_export_top != 0:
@@ -484,7 +476,8 @@ class LoopExportHandler(LoopHandler):
             rich_console.print(
                 f'\nLoop points for "{self.musiclooper.filename}":\n'
                 f"LOOP_START: {self._fmt(loop_start)}\n"
-                f"LOOP_END: {self._fmt(loop_end)}\n"
+                f"LOOP_END: {self._fmt(loop_end)}\n",
+                markup=False,
             )
 
     def alt_export_runner(self, mode: Literal["STDOUT", "TXT"]):
@@ -540,10 +533,15 @@ class LoopExportHandler(LoopHandler):
             message = f'Exported {tag_desc} in-place to "{self.musiclooper.filepath}"'
         else:
             message = f'Exported {tag_desc} of "{self.musiclooper.filename}" to {copy_description} in "{self.output_directory}"'
+        self._report(message)
+
+    def _report(self, message: str):
+        """Logs the message in batch mode, or prints it otherwise
+        (as plain text: file names may contain brackets, which rich would parse as markup)."""
         if self.batch_mode:
             logging.info(message)
         else:
-            rich_console.print(message)
+            rich_console.print(message, markup=False)
 
     def _report_error(self, e: Exception):
         logging.error(e)
@@ -630,7 +628,7 @@ class BatchHandler:
                     pbar,
                     advance=1,
                     description=(
-                        f"Processing \"{os.path.relpath(file_path, self.directory_path)}\""
+                        f"Processing \"{escape(os.path.relpath(file_path, self.directory_path))}\""
                     ),
                 )
                 task_kwargs = {
