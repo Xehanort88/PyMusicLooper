@@ -269,9 +269,8 @@ def tag(**kwargs):
         raise click.UsageError(
             "Must specify --tag-names unless writing a WAV smpl chunk."
         )
-    # Unlike the other commands, tag analyzes the audio by default, even if the file already has loop tags
-    if kwargs.get("read_tags") is None:
-        kwargs["read_tags"] = False
+    # Like the other commands, tag reuses the loop points already stored in the file (with auto-detected tag names),
+    # e.g. to write them under other tag names or to a smpl chunk; --no-read-tags analyzes the audio instead
     kwargs["tag_mode"] = True
     run_handler(**kwargs)
 

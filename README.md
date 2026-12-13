@@ -119,7 +119,7 @@ pymusiclooper -i play --url "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 pymusiclooper play --path "TRACK_NAME.mp3" --read-tags --tag-names LOOP_START LOOP_END
 ```
 
-*Note: if a file already has loop metadata tags (e.g. LOOP_START/LOOP_END or LOOPSTART/LOOPLENGTH), or is a WAV file with a loop in its sampler (`smpl`) chunk, all commands except `tag` use those loop points and skip the (slower) loop analysis; in interactive mode, the detected loop points are listed after the tagged ones. Use `--no-read-tags` to ignore the tags, or `--read-tags` to use only them; with `--read-tags`, files without valid loop tags are skipped. `tag` analyzes the audio unless `--read-tags` is given.*
+*Note: if a file already has loop metadata tags (e.g. LOOP_START/LOOP_END or LOOPSTART/LOOPLENGTH), or is a WAV file with a loop in its sampler (`smpl`) chunk, all commands (including `tag`) use those loop points and skip the (slower) loop analysis; in interactive mode, the detected loop points are listed after the tagged ones. Use `--no-read-tags` to ignore the tags, or `--read-tags` to use only them; with `--read-tags`, files without valid loop tags are skipped.*
 
 ### Export
 

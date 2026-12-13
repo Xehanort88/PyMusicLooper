@@ -335,7 +335,7 @@ def test_split_audio_extend_and_export_points_use_tags(
     assert "120000" in res_pts.output
 
 
-def test_tag_command_still_analyzes_when_file_has_old_tags(loopable_wav: Path, cli_runner):
+def test_tag_command_no_read_tags_analyzes_when_file_has_old_tags(loopable_wav: Path, cli_runner):
     ml = MusicLooper(str(loopable_wav))
     ml.export_tags(11111, 144444, "LOOP_START", "LOOP_END", in_place=True)
 
@@ -351,10 +351,29 @@ def test_tag_command_still_analyzes_when_file_has_old_tags(loopable_wav: Path, c
             "LOOP_START",
             "LOOP_END",
             "--in-place",
+            "--no-read-tags",
         ],
     )
     assert res.exit_code == 0, res.output
     assert MusicLooper(str(loopable_wav)).read_tags() != (11111, 144444)
+
+
+def test_tag_command_reuses_existing_tags_by_default(loopable_wav: Path, tmp_path: Path, cli_runner, monkeypatch):
+    ml = MusicLooper(str(loopable_wav))
+    ml.export_tags(11111, 144444, "LOOPSTART", "LOOPLENGTH", in_place=True, write_smpl=False)
+
+    def fail_analyze(*args, **kwargs):
+        raise AssertionError("should not analyze")
+    monkeypatch.setattr(MusicLooper, "find_loop_pairs", fail_analyze)
+
+    out_dir = tmp_path / "out"
+    res = cli_runner.invoke(
+        cli_main,
+        ["tag", "--path", str(loopable_wav), "--tag-names", "LOOP_START", "LOOP_END", "-o", str(out_dir)],
+    )
+    assert res.exit_code == 0, res.output
+    tagged = MusicLooper(str(out_dir / f"{loopable_wav.stem}-tagged.wav"))
+    assert tagged.read_tags("LOOP_START", "LOOP_END") == (11111, 144444)
 
 
 def test_split_audio_url_opus_unicode_filename(tmp_path: Path, cli_runner, monkeypatch):
