@@ -160,7 +160,7 @@ pymusiclooper -i tag --path "TRACK_NAME.mp3" --tag-names LOOP_START LOOP_END
 pymusiclooper -i trim --path "TRACK_NAME.wav" --keep-after 1000
 
 # In interactive mode, the other export subcommands also offer to trim WAV, FLAC and OGG Vorbis files
-# after the loop is chosen (except when printing loop points to the terminal); with `tag`, a single tagged and trimmed copy is written
+# after the loop is chosen (press Enter to accept; except when printing loop points to the terminal); with `tag`, a single tagged and trimmed copy is written
 pymusiclooper -i tag --path "TRACK_NAME.ogg" --tag-names LOOPSTART LOOPLENGTH
 
 

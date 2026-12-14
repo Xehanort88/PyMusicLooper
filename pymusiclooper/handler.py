@@ -423,11 +423,16 @@ class LoopExportHandler(LoopHandler):
             self._report_error(e)
 
     def trim_prompt(self) -> Tuple[bool, int]:
-        """Asks whether to also losslessly trim the audio after the chosen loop end, and how many samples to keep after it."""
+        """Asks whether to also losslessly trim the audio after the chosen loop end (yes by default),
+        and how many samples to keep after it."""
         try:
-            answer = rich_console.input("Trim the audio after the loop end? [cyan]\\[y/N][/]: ")
-            if answer.strip().lower() not in ("y", "yes"):
-                return False, 0
+            while True:
+                answer = rich_console.input("Trim the audio after the loop end? [cyan]\\[Y/n][/]: ").strip().lower()
+                if answer in ("n", "no"):
+                    return False, 0
+                if answer in ("", "y", "yes"):
+                    break
+                rich_console.print("Please answer y or n, or press Enter for yes.")
 
             while True:
                 keep_after = rich_console.input(

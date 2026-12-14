@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `trim` command: losslessly cut the audio a given number of samples (`--keep-after`, 100 by default) after the loop end, keeping the original format, bit depth and metadata (WAV, FLAC and Ogg Vorbis only). WAV and Ogg Vorbis files are cut without re-encoding. Supports the tag-reading options, e.g. `trim --read-tags` to trim already tagged files without analyzing them
-- Interactive mode offers to trim WAV, FLAC and Ogg Vorbis files after the loop end once the loop is chosen (except when printing loop points to the terminal, or tagging in place); with `tag`, a single tagged and trimmed copy is written
+- Interactive mode offers to trim WAV, FLAC and Ogg Vorbis files after the loop end once the loop is chosen (pressing Enter accepts; except when printing loop points to the terminal, or tagging in place); with `tag`, a single tagged and trimmed copy is written
 - In interactive mode (and with `--alt-export-top`), a file's loop tags are listed as the first choice, followed by the detected loop points, instead of skipping the loop analysis
 - `tag` reuses the loop points already stored in a file (e.g. in LOOPSTART/LOOPLENGTH tags or a WAV `smpl` chunk), like the other commands, so they can be written anew under other tag names or to a `smpl` chunk without analyzing the audio; `tag --no-read-tags` analyzes the audio instead
 - Batch processing ends with a summary of the processed files (with loop points from their tags or detected ones), and of the skipped and failed files grouped by reason

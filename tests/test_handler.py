@@ -62,8 +62,10 @@ def test_interactive_exits_cleanly_on_interrupt(monkeypatch, interrupt):
 @pytest.mark.parametrize(
     ("answers", "expected"),
     [
-        (("",), (False, 0)),
+        (("", ""), (True, handler.RECOMMENDED_KEEP_AFTER)),
         (("n",), (False, 0)),
+        (("No",), (False, 0)),
+        (("maybe", "n"), (False, 0)),
         (("y", ""), (True, handler.RECOMMENDED_KEEP_AFTER)),
         (("Y", "0"), (True, 0)),
         (("yes", "abc", "-5", "1.5", "10"), (True, 10)),
@@ -111,7 +113,7 @@ def test_interactive_trim_prompt_declined(monkeypatch, fake_input, track, tmp_pa
     out_dir = tmp_path / "out"
     export_handler = _interactive_export_handler(monkeypatch, source_path, out_dir, tag_names=("LOOP_START", "LOOP_END"))
 
-    fake_input("0", "")
+    fake_input("0", "n")
     export_handler.run()
 
     assert os.listdir(out_dir) == ["track-tagged.flac"]
