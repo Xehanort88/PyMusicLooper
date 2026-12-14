@@ -88,6 +88,28 @@ def test_approx_loop_position_respected(looper):
     assert_whole_patterns(best.loop_start, best.loop_end)
 
 
+@pytest.mark.parametrize(
+    ("approx", "message"),
+    [
+        ((14.0, 6.0), "must come before the approximate loop end"),
+        ((6.0, 30.0), "is past the end of"),
+    ],
+)
+def test_approx_loop_position_rejects_impossible_positions(looper, approx, message):
+    with pytest.raises(LoopNotFoundError, match=message):
+        looper.find_loop_pairs(approx_loop_start=approx[0], approx_loop_end=approx[1])
+
+
+def test_approx_loop_position_error_explains_the_search(looper, monkeypatch):
+    monkeypatch.setattr(analysis, "_find_candidate_pairs", lambda *args: [])
+    with pytest.raises(LoopNotFoundError) as excinfo:
+        looper.find_loop_pairs(approx_loop_start=6.0, approx_loop_end=14.0)
+    message = str(excinfo.value)
+    assert "within 2s of 6.000s" in message
+    assert "within 2s of 14.000s" in message
+    assert "4.000s to 12.000s long" in message
+
+
 def test_disable_pruning_keeps_at_least_as_many_pairs(looper, pairs):
     unpruned = looper.find_loop_pairs(disable_pruning=True)
     assert len(unpruned) >= len(pairs)

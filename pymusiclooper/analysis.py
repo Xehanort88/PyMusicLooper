@@ -61,6 +61,22 @@ class LoopPair:
     from_metadata: bool = False
 
 
+# How far from each approximate loop point (in seconds) the loop points are searched for
+_APPROX_SEARCH_WINDOW_S = 2
+
+
+def _approx_no_loop_hint(approx_loop_start: float, approx_loop_end: float) -> str:
+    """Describes the loop points searched for near the given approximate positions (in seconds)."""
+    w = _APPROX_SEARCH_WINDOW_S
+    length = approx_loop_end - approx_loop_start
+    return (
+        f"near the approximate loop points: only loop starts within {w}s of {approx_loop_start:.3f}s"
+        f" and loop ends within {w}s of {approx_loop_end:.3f}s were checked, i.e. loops"
+        f" {max(0.0, length - 2 * w):.3f}s to {length + 2 * w:.3f}s long."
+        " If the music repeats with another period, move the loop end to about one period after the loop start"
+    )
+
+
 def find_best_loop_points(
     mlaudio: MLAudio,
     min_duration_multiplier: float = 0.35,
@@ -105,7 +121,22 @@ def find_best_loop_points(
     # Loop points must be at least 1 frame apart
     min_loop_duration = max(1, min_loop_duration)
 
+    # Why no loop points could be found, for the error messages
+    no_loop_hint = "with current parameters"
+
     if approx_loop_start is not None and approx_loop_end is not None:
+        if approx_loop_start >= approx_loop_end:
+            raise LoopNotFoundError(
+                f"The approximate loop start ({approx_loop_start:.3f}s) must come before"
+                f" the approximate loop end ({approx_loop_end:.3f}s)."
+            )
+        if approx_loop_end > mlaudio.total_duration:
+            raise LoopNotFoundError(
+                f"The approximate loop end ({approx_loop_end:.3f}s) is past the end of"
+                f" \"{mlaudio.filename}\" ({mlaudio.total_duration:.3f}s)."
+            )
+        no_loop_hint = _approx_no_loop_hint(approx_loop_start, approx_loop_end)
+
         # Skipping the unnecessary beat analysis (in this case) speeds up the analysis runtime by ~2x
         # and significantly reduces the total memory consumption
         chroma, frame_loudness, frame_power, _, _ = _analyze_audio(mlaudio, skip_beat_analysis=True)
@@ -119,7 +150,7 @@ def find_best_loop_points(
             approx_loop_end, apply_trim_offset=True
         )
 
-        n_frames_to_check = mlaudio.seconds_to_frames(2)
+        n_frames_to_check = mlaudio.seconds_to_frames(_APPROX_SEARCH_WINDOW_S)
 
         # Adjust min and max loop duration checks to the specified range
         min_loop_duration = (
@@ -199,9 +230,7 @@ def find_best_loop_points(
     )
 
     if not candidate_pairs:
-        raise LoopNotFoundError(
-            f"No loop points found for \"{mlaudio.filename}\" with current parameters."
-        )
+        raise LoopNotFoundError(f"No loop points found for \"{mlaudio.filename}\" {no_loop_hint}.")
 
     filtered_candidate_pairs = _assess_and_filter_loop_pairs(
         mlaudio, chroma, bpm, candidate_pairs, disable_pruning, frame_power=frame_power
@@ -251,9 +280,7 @@ def find_best_loop_points(
         _prioritize_duration(filtered_candidate_pairs)
 
     if not filtered_candidate_pairs:
-        raise LoopNotFoundError(
-            f"No loop points found for {mlaudio.filename} with current parameters."
-        )
+        raise LoopNotFoundError(f"No loop points found for \"{mlaudio.filename}\" {no_loop_hint}.")
 
     logging.info(
         f"Filtered to {len(filtered_candidate_pairs)} best candidate loop points"
